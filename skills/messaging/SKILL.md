@@ -1,297 +1,222 @@
 ---
 name: messaging
 description: >
-  Asynchronous messaging patterns for .NET applications. Covers Wolverine and
-  MassTransit, outbox pattern, saga and choreography, and broker configuration
-  for RabbitMQ and Azure Service Bus.
-  Load this skill when implementing event-driven communication, background
-  processing, module-to-module messaging, or when the user mentions "Wolverine",
-  "MassTransit", "message bus", "RabbitMQ", "Azure Service Bus", "event",
-  "publish", "consumer", "outbox", "saga", "integration event", "queue",
-  or "pub/sub".
+  Messaging and CQRS dispatch for the AOT reference stack. Covers source-generated
+  Mediator (martinothamar) for in-process commands/queries and pipeline behaviours,
+  the ADO.NET/stored-procedure transactional outbox, a CDC relay that publishes to
+  the broker, integration-event contracts, and idempotent consumers.
+  Load this skill when implementing CQRS dispatch, event-driven communication,
+  background publishing, module-to-module messaging, or when the user mentions
+  "Mediator", "ICommand", "IQuery", "pipeline behaviour", "outbox", "CDC",
+  "integration event", "Service Bus", "publish", "consumer", "saga", or "pub/sub".
 ---
 
 # Messaging
 
 ## Core Principles
 
-1. **Wolverine is the recommended default** — MIT licensed, combines mediator + messaging in one library with built-in outbox, saga support, and convention-based handlers. MassTransit is an alternative but requires a commercial license from v9.
-2. **Outbox pattern for reliability** — Always use the transactional outbox to ensure messages are published only when the database transaction succeeds.
-3. **Choreography for simple flows, saga for complex** — If a workflow has 2-3 steps, use event choreography. If it has compensating actions or complex state, use a saga.
-4. **Messages are contracts** — Put message types in a shared contracts project. Keep them as simple records with primitive types.
+1. **Source-generated `Mediator` is the default dispatcher** — Use `Mediator` by martinothamar (`Mediator.Abstractions` + `Mediator.SourceGenerator`). It builds a static dispatch table at compile time — no reflection — so it survives `PublishAot=true`. MediatR (reflection, IL2026/IL3050) and Wolverine/MassTransit (reflection-based discovery) are **not AOT-compatible** and are fallbacks only for non-AOT services.
+2. **Transactional outbox for reliability** — A state change and its integration event commit in **one SQL transaction** via an outbox table. Never publish to the broker in the same code path as the database write — a dual-write loses or phantoms events on partial failure.
+3. **A CDC relay publishes, the handler never does** — A `BackgroundService` reads new outbox rows via SQL Server Change Data Capture (checkpointed by LSN) and publishes to the broker behind a Polly pipeline. Delivery is at-least-once; broker dedup + idempotent consumers cover re-delivery.
+4. **Messages are contracts** — Integration events are simple records of primitives in a shared contracts project. No behaviour, no domain types. Domain events stay in-process; integration events cross service boundaries.
 
 ## Patterns
 
-### Wolverine Setup
+### Source-Generated Mediator Setup
+
+The `Mediator.SourceGenerator` analyzer goes in the **API (composition-root) project only** — it scans the whole compilation from there. Adding it to another project generates a second `AddMediator()` and fails the build with CS0121.
 
 ```csharp
 // Program.cs
-builder.Host.UseWolverine(opts =>
+builder.Services.AddMediator(o => o.ServiceLifetime = ServiceLifetime.Scoped);
+
+// Application — four interfaces, sealed record messages
+public sealed record CreateOrderCommand(Guid CustomerId, IReadOnlyList<OrderLineDto> Lines)
+    : ICommand<Result<Guid>>;
+
+internal sealed class CreateOrderHandler(IOrderRepository orders, IOutboxRepository outbox, IUnitOfWork uow)
+    : ICommandHandler<CreateOrderCommand, Result<Guid>>
 {
-    // Auto-discover handlers from this assembly
-    opts.Discovery.IncludeAssembly(typeof(Program).Assembly);
-
-    // RabbitMQ transport
-    opts.UseRabbitMq(rabbit =>
+    public async ValueTask<Result<Guid>> Handle(CreateOrderCommand command, CancellationToken ct)
     {
-        rabbit.HostName = "localhost";
-        // Or from configuration:
-        // rabbit.HostName = builder.Configuration["RabbitMq:Host"]!;
-    })
-    .AutoProvision()   // Create queues/exchanges automatically
-    .AutoPurgeOnStartup(); // Dev only — clear queues on startup
-
-    // Enable transactional outbox with EF Core
-    opts.Services.AddDbContextWithWolverineIntegration<AppDbContext>(x =>
-        x.UseNpgsql(builder.Configuration.GetConnectionString("Default")));
-
-    opts.Policies.AutoApplyTransactions(); // Wrap handlers in DB transactions
-});
-```
-
-**Why**: `UseWolverine()` registers handler discovery, transport, and outbox in one place. `AutoProvision()` eliminates manual broker setup during development.
-
-### Publishing Events
-
-Wolverine supports two publishing styles: cascading messages (return values) and explicit publishing.
-
-```csharp
-// Message contract (in shared Contracts project)
-public record OrderCreated(Guid OrderId, string CustomerId, decimal Total, DateTimeOffset CreatedAt);
-
-// Style 1: Cascading messages — return the event from the handler
-// Wolverine automatically publishes returned messages after the handler completes.
-public static class CreateOrder
-{
-    public record Command(string CustomerId, List<OrderItem> Items);
-    public record Response(Guid OrderId, decimal Total);
-
-    public static async Task<(Response, OrderCreated)> HandleAsync(
-        Command command, AppDbContext db, TimeProvider clock, CancellationToken ct)
-    {
-        var order = Order.Create(command.CustomerId, command.Items, clock.GetUtcNow());
-        db.Orders.Add(order);
-        await db.SaveChangesAsync(ct);
-
-        var response = new Response(order.Id, order.Total);
-        var @event = new OrderCreated(order.Id, order.CustomerId, order.Total, order.CreatedAt);
-
-        return (response, @event); // Both are published automatically
+        // validate → create aggregate → orders.AddAsync → outbox.AddAsync → uow.SaveChangesAsync
     }
 }
 ```
 
-```csharp
-// Style 2: Explicit publishing via IMessageBus
-public static class CreateOrder
-{
-    public record Command(string CustomerId, List<OrderItem> Items);
-    public record Response(Guid OrderId, decimal Total);
+Why source-gen over convention discovery: Wolverine/MassTransit find handlers by scanning assemblies for a `Handle`/`Consume` signature at runtime — the AOT trimmer removes the reflection metadata and the handler silently never fires. Compile-time dispatch is both faster and trim-safe.
 
-    public static async Task<Response> HandleAsync(
-        Command command, AppDbContext db, IMessageBus bus, TimeProvider clock, CancellationToken ct)
-    {
-        var order = Order.Create(command.CustomerId, command.Items, clock.GetUtcNow());
-        db.Orders.Add(order);
-        await db.SaveChangesAsync(ct);
+### Pipeline Behaviours
 
-        await bus.PublishAsync(new OrderCreated(
-            order.Id, order.CustomerId, order.Total, order.CreatedAt));
-
-        return new Response(order.Id, order.Total);
-    }
-}
-```
-
-**Why**: Cascading messages (tuple return) are simpler and testable — the handler is a pure function. Use explicit `IMessageBus` when publishing is conditional or requires multiple events.
-
-### Consuming Events
-
-Wolverine uses convention-based handlers — no interface, no base class. Just a `Handle` method with the message type as the first parameter.
+`Mediator` supports source-generated pipeline behaviours for cross-cutting concerns (validation, logging, metrics). They run in registration order around every handler — no reflection.
 
 ```csharp
-// Notifications module — handles OrderCreated from Orders module
-public static class OrderCreatedHandler
+public sealed class ValidationBehaviour<TMessage, TResponse>(IEnumerable<IValidator<TMessage>> validators)
+    : IPipelineBehavior<TMessage, TResponse> where TMessage : notnull
 {
-    public static async Task HandleAsync(
-        OrderCreated message, NotificationsDbContext db, ILogger logger, CancellationToken ct)
+    public async ValueTask<TResponse> Handle(TMessage message, MessageHandlerDelegate<TMessage, TResponse> next, CancellationToken ct)
     {
-        logger.LogInformation("Processing OrderCreated: {OrderId}", message.OrderId);
-
-        var notification = new OrderNotification(message.OrderId, message.CustomerId);
-        db.Notifications.Add(notification);
-        await db.SaveChangesAsync(ct);
-    }
-}
-```
-
-**Why**: Convention-based handlers have zero ceremony. Wolverine discovers them by signature: any public method named `Handle`/`HandleAsync`/`Consume`/`ConsumeAsync` with the message type as the first parameter.
-
-### Transactional Outbox
-
-Ensures messages are only published if the database transaction succeeds.
-
-```csharp
-// 1. Register DbContext with Wolverine integration
-builder.Host.UseWolverine(opts =>
-{
-    opts.Services.AddDbContextWithWolverineIntegration<AppDbContext>(x =>
-        x.UseNpgsql(builder.Configuration.GetConnectionString("Default")));
-
-    opts.Policies.AutoApplyTransactions();
-});
-
-// 2. DbContext — add Wolverine outbox tables
-public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(options)
-{
-    public DbSet<Order> Orders => Set<Order>();
-
-    protected override void OnModelCreating(ModelBuilder modelBuilder)
-    {
-        // Wolverine inbox/outbox tables — required for transactional messaging
-        modelBuilder.AddIncomingWolverineMessageTable();
-        modelBuilder.AddOutgoingWolverineMessageTable();
-    }
-}
-```
-
-**Why**: `AddDbContextWithWolverineIntegration` + `AutoApplyTransactions` wraps every handler in a transaction that includes outbox writes. Messages are only sent after the transaction commits — no dual-write problem.
-
-### Saga (Stateful Orchestration)
-
-Wolverine sagas use a `Saga<T>` base class with `Start` and `Handle` methods. Cascading messages drive the saga forward.
-
-```csharp
-public record OrderSagaState(Guid Id)
-{
-    public string? CustomerId { get; set; }
-    public bool PaymentReceived { get; set; }
-}
-
-public class OrderSaga : Saga<OrderSagaState>
-{
-    public Guid Id { get; set; }
-
-    // Start the saga when an OrderCreated event arrives
-    public static (OrderSagaState, ProcessPayment) Start(OrderCreated message)
-    {
-        var state = new OrderSagaState(message.OrderId)
+        foreach (var validator in validators)
         {
-            CustomerId = message.CustomerId
-        };
-
-        var command = new ProcessPayment(message.OrderId, message.Total);
-        return (state, command); // State is persisted, command is sent
-    }
-
-    // Handle payment result
-    public CompleteOrder Handle(PaymentCompleted message)
-    {
-        PaymentReceived = true;
-        MarkCompleted(); // Ends the saga
-        return new CompleteOrder(Id);
-    }
-
-    // Compensating action on failure
-    public CancelOrder Handle(PaymentFailed message)
-    {
-        MarkCompleted();
-        return new CancelOrder(Id);
+            var result = await validator.ValidateAsync(message, ct);
+            if (!result.IsValid) throw new ValidationException(result.Errors);
+        }
+        return await next(message, ct);
     }
 }
+
+// Program.cs — registered explicitly, no assembly scan
+builder.Services.AddSingleton(typeof(IPipelineBehavior<,>), typeof(ValidationBehaviour<,>));
 ```
 
-**Why**: Wolverine sagas use simple C# methods instead of a state machine DSL. Each handler returns cascading messages to drive the workflow. `MarkCompleted()` cleans up the saga state.
-
-### Alternative: MassTransit
-
-MassTransit is a mature alternative with a commercial license requirement from v9+. Key API surface:
+### Integration Event Contracts
 
 ```csharp
-// Setup
-builder.Services.AddMassTransit(x =>
-{
-    x.SetKebabCaseEndpointNameFormatter();
-    x.AddConsumers(typeof(Program).Assembly);
-    x.UsingRabbitMq((context, cfg) =>
-    {
-        cfg.Host(builder.Configuration.GetConnectionString("RabbitMq"));
-        cfg.ConfigureEndpoints(context);
-    });
-});
+// Contracts project — plain records, primitives only, shared across services
+public sealed record OrderPlacedIntegrationEvent(Guid OrderId, Guid CustomerId, decimal Total, DateTimeOffset OccurredAt);
+```
 
-// Publishing
-await publishEndpoint.Publish(new OrderCreated(...), ct);
+### Transactional Outbox Write
 
-// Consuming — requires IConsumer<T> interface
-public class OrderCreatedConsumer(AppDbContext db) : IConsumer<OrderCreated>
+The command handler serializes the integration event (source-generated JSON, never raw `JsonSerializer.Serialize<T>`) and writes it to `dbo.OutboxMessages` through the **same** `UnitOfWork` connection and transaction as the aggregate change. One `SaveChangesAsync` commits both atomically.
+
+```csharp
+// Infrastructure/Persistence/OutboxRepository.cs
+internal sealed class OutboxRepository(IUnitOfWork uow, IApplicationJsonSerializer json) : IOutboxRepository
 {
-    public async Task Consume(ConsumeContext<OrderCreated> context)
+    public async Task AddAsync(IDomainEvent evt, CancellationToken ct)
     {
-        var message = context.Message;
-        // Handle event...
+        await using var cmd = new SqlCommand("dbo.Outbox_Insert", uow.Connection, uow.Transaction)
+            { CommandType = CommandType.StoredProcedure };
+        cmd.Parameters.AddWithValue("@Id", evt.EventId);
+        cmd.Parameters.AddWithValue("@Type", evt.GetType().Name);
+        cmd.Parameters.AddWithValue("@Payload", json.Serialize(evt));   // source-gen JSON
+        cmd.Parameters.AddWithValue("@OccurredAt", evt.OccurredAt);
+        await cmd.ExecuteNonQueryAsync(ct);
     }
 }
 
-// Outbox
-x.AddEntityFrameworkOutbox<AppDbContext>(o =>
-{
-    o.UsePostgres();
-    o.UseBusOutbox();
-});
-
-// Saga — uses MassTransitStateMachine<TState>
-public class OrderSaga : MassTransitStateMachine<OrderSagaState> { /* ... */ }
+// Handler — write state + outbox, then one commit (see clean-architecture skill)
+await orders.AddAsync(order, ct);
+foreach (var evt in order.DomainEvents) await outbox.AddAsync(evt, ct);
+await uow.SaveChangesAsync(ct);   // aggregate rows + outbox rows commit together
 ```
 
-> **License note**: MassTransit v9+ requires a commercial license for production use. Wolverine (MIT) is the recommended default for new projects.
+### CDC Relay (Background Publisher)
+
+A `BackgroundService` polls Change Data Capture for new outbox rows and publishes them to Service Bus. Because it is a Singleton, it must **not** inject the scoped `UnitOfWork`/repositories directly — it creates a scope per batch (see the `dependency-injection` skill).
+
+```csharp
+public sealed class OutboxRelay(
+    IServiceScopeFactory scopes,
+    ServiceBusSender sender,
+    ResiliencePipeline pipeline) : BackgroundService     // Polly: timeout → circuit breaker → retry
+{
+    protected override async Task ExecuteAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            using var scope = scopes.CreateScope();
+            var reader = scope.ServiceProvider.GetRequiredService<IOutboxReader>();
+
+            await foreach (var msg in reader.ReadUncheckpointedAsync(ct))   // ordered by CDC LSN
+            {
+                await pipeline.ExecuteAsync(async token =>
+                    await sender.SendMessageAsync(new ServiceBusMessage(msg.Payload)
+                        { MessageId = msg.Id.ToString() }, token), ct);      // MessageId = broker dedup key
+
+                await reader.CheckpointAsync(msg.Lsn, ct);
+            }
+
+            await Task.Delay(TimeSpan.FromSeconds(1), ct);
+        }
+    }
+}
+```
+
+Why CDC over polling a status column: CDC reads the transaction log, so the relay never contends with writers on the outbox table and preserves commit order via the LSN checkpoint.
+
+### Idempotent Consumers
+
+At-least-once delivery means a consumer can see the same message twice. Dedup on the message id before applying side effects.
+
+```csharp
+public async Task ConsumeAsync(OrderPlacedIntegrationEvent evt, Guid messageId, CancellationToken ct)
+{
+    if (await inbox.AlreadyProcessedAsync(messageId, ct)) return;   // seen this MessageId before → skip
+
+    // ... apply the side effect (in the same transaction as the inbox insert) ...
+    await inbox.MarkProcessedAsync(messageId, ct);
+}
+```
 
 ## Anti-patterns
 
-### Don't Publish Events Without Outbox
+### Dual-Writing State and Events
 
 ```csharp
-// BAD — if SaveChanges succeeds but Publish fails, data is inconsistent
-await db.SaveChangesAsync(ct);
-await bus.PublishAsync(new OrderCreated(...));
+// BAD — DB write and broker send in the same path; the event is lost if the send fails after commit
+await orders.AddAsync(order, ct);
+await serviceBusSender.SendMessageAsync(message, ct);
 
-// GOOD — use transactional outbox (messages are in the same transaction)
-// Configure AddDbContextWithWolverineIntegration() + AutoApplyTransactions()
-// Wolverine handles this automatically
+// GOOD — write the event to the outbox in the same transaction; the CDC relay publishes it later
+foreach (var evt in order.DomainEvents) await outbox.AddAsync(evt, ct);
+await uow.SaveChangesAsync(ct);
 ```
 
-### Don't Put Complex Logic in Message Contracts
+### Reflection-Based Handler Discovery
 
 ```csharp
-// BAD — behavior in a message
-public record OrderCreated(Guid OrderId)
-{
-    public decimal CalculateShipping() => /* logic */; // DON'T
-}
+// BAD — Wolverine/MassTransit scan assemblies for handler signatures at runtime; the AOT trimmer
+// strips the metadata and the handler silently never fires
+opts.Discovery.IncludeAssembly(typeof(Program).Assembly);
+
+// GOOD — source-generated dispatch table; the generator sees every handler at compile time
+builder.Services.AddMediator();   // Mediator.SourceGenerator in the API project only
+```
+
+### Behaviour in Message Contracts
+
+```csharp
+// BAD — logic on a message; contracts must be pure data shared across services
+public sealed record OrderPlaced(Guid OrderId) { public decimal CalculateShipping() => /* ... */; }
 
 // GOOD — messages are pure data
-public record OrderCreated(Guid OrderId, string CustomerId, decimal Total, DateTimeOffset CreatedAt);
+public sealed record OrderPlacedIntegrationEvent(Guid OrderId, Guid CustomerId, decimal Total, DateTimeOffset OccurredAt);
 ```
 
-### Don't Use Fire-and-Forget for Important Events
+### Fire-and-Forget Publishing
 
 ```csharp
-// BAD — no guarantee of delivery
-_ = Task.Run(() => bus.PublishAsync(new OrderCreated(...)));
+// BAD — no delivery guarantee; the event vanishes if the process dies
+_ = Task.Run(() => sender.SendMessageAsync(message));
 
-// GOOD — await the publish (with outbox, this is transactional)
-await bus.PublishAsync(new OrderCreated(...));
+// GOOD — the outbox row is committed transactionally; the relay guarantees at-least-once delivery
+await outbox.AddAsync(evt, ct);
+await uow.SaveChangesAsync(ct);
 ```
+
+## Non-AOT Fallback: Wolverine / MassTransit
+
+For a service that is **not** AOT-published (e.g. a Blazor Server render host, or a legacy JIT service), Wolverine (MIT) bundles mediator + messaging + a built-in EF Core outbox with far less wiring, and MassTransit (commercial license from v9) offers `IConsumer<T>` + `AddEntityFrameworkOutbox`. Both rely on runtime reflection for handler discovery, so **do not use them on the AOT reference stack** — they compile but drop handlers when trimmed. If you adopt one, document that the service is a deliberate non-AOT exception.
 
 ## Decision Guide
 
 | Scenario | Recommendation |
 |----------|---------------|
-| Module-to-module communication (new project) | Wolverine with events (MIT, free) |
-| Module-to-module communication (existing MassTransit) | MassTransit (commercial license required from v9) |
-| Reliable event publishing | Transactional outbox (both Wolverine and MassTransit support this) |
-| Simple 2-3 step workflow | Event choreography |
-| Complex workflow with compensation | Wolverine saga or MassTransit saga |
-| Local development broker | RabbitMQ (via Docker or Aspire) |
-| Production cloud broker | Azure Service Bus or RabbitMQ |
-| Want single lib for mediator + messaging | Wolverine (replaces both Mediator and MassTransit) |
+| In-process command/query dispatch | Source-generated `Mediator`; generator in the API project only |
+| Cross-cutting concern (validation, logging) | `IPipelineBehavior<,>`, registered explicitly |
+| Reliable integration-event publishing | Transactional outbox (ADO.NET stored proc) + CDC relay |
+| Publishing to the broker | `OutboxRelay` BackgroundService, Polly pipeline, `IServiceScopeFactory` |
+| Handling duplicate delivery | Idempotent consumer + inbox dedup on `MessageId` |
+| Message/event shape | Plain record of primitives in a shared `Contracts` project |
+| Production broker | Azure Service Bus (duplicate detection enabled) |
+| Non-AOT service needing mediator + messaging | Wolverine (MIT) — explicitly a non-AOT fallback |
+
+## Related
+
+- `clean-architecture` — where the outbox write sits in the command handler
+- `ddd` — domain events vs integration events; the `AggregateRoot` event list
+- `dependency-injection` — scoping a Scoped service inside the Singleton relay
+- `resilience` — the Polly timeout → circuit breaker → retry pipeline
+- `error-handling` — Result pattern for expected handler failures

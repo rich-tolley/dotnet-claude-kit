@@ -29,19 +29,19 @@ The version ranges below (e.g., "13.x") indicate the **minimum recommended major
 
 ## Mediator / In-Process Messaging
 
-### Mediator (Recommended Default)
+### Mediator (Recommended Default — the reference-stack CQRS dispatcher)
 
-- **Package:** `Mediator.Abstractions` + `Mediator.SourceGenerator` (3.x)
+- **Package:** `Mediator.Abstractions` + `Mediator.SourceGenerator` (3.x) — martinothamar
 - **License:** MIT (free, no commercial restrictions)
-- **Rationale:** Source-generated mediator with a near-identical API to MediatR (`IRequest<T>`, `IRequestHandler<T,R>`, `IPipelineBehavior<T,R>`, `ISender`). No reflection, Native AOT compatible, and significantly faster than MediatR in benchmarks. Registration: `services.AddMediator()`. 5M+ NuGet downloads, actively maintained.
-- **When NOT to use:** If your application has fewer than 5 features and the indirection adds complexity without benefit. If you need message durability or distributed messaging — use Wolverine instead. If you want the absolute simplest approach, use raw handler classes injected directly.
+- **Rationale:** Source-generated mediator that builds a static dispatch table at compile time — **no reflection, fully Native-AOT compatible**, and significantly faster than MediatR. This is the reference stack's CQRS mechanism: `ICommand`/`IQuery` + `ICommandHandler`/`IQueryHandler`, `IPipelineBehavior<T,R>`, `ISender`. Registration: `services.AddMediator()`. **Critical:** the `Mediator.SourceGenerator` analyzer goes in the **API project only** (referencing it from Application too generates a second `AddMediator()` and fails the build with CS0121). 5M+ NuGet downloads, actively maintained.
+- **When NOT to use:** If you want the absolute simplest approach on a tiny fallback-path app, raw handler classes injected directly are fine. Do not reach for MediatR (reflection-based, IL2026/IL3050 under AOT, and now commercially licensed).
 
-### Wolverine
+### Wolverine (Caveat: convention/reflection model — verify under AOT)
 
 - **Package:** `WolverineFx` (3.x)
 - **License:** MIT (free, no commercial restrictions)
-- **Rationale:** Combines mediator + messaging in one library. Built-in outbox, saga support, and direct integration with RabbitMQ/Azure Service Bus. Convention-based handlers (no interfaces). Good choice if you want a single library for both in-process and distributed messaging, avoiding the need for a separate MassTransit dependency.
-- **When NOT to use:** If you only need a simple in-process mediator without messaging (use Mediator instead). If your team prefers explicit interfaces over convention-based discovery.
+- **Rationale:** Combines mediator + messaging in one library with a built-in outbox and saga support. **AOT caveat:** Wolverine discovers handlers by convention and generates/loads code at runtime; this reflection/runtime-codegen model is not aligned with the Native-AOT reference stack. Consider it only on the non-AOT fallback path, and validate an AOT publish before committing to it.
+- **When NOT to use:** On the AOT reference stack — use source-generated `Mediator` for in-process CQRS and the transactional outbox + CDC processor for messaging. Also skip it if you only need a simple in-process mediator, or if your team prefers explicit interfaces over convention-based discovery.
 
 ### MediatR (Commercial License)
 
@@ -62,13 +62,19 @@ The version ranges below (e.g., "13.x") indicate the **minimum recommended major
 
 ---
 
-## ORM / Data Access
+## Data Access
 
-### Entity Framework Core
+### Microsoft.Data.SqlClient — ADO.NET + Stored Procedures (Recommended Default)
+
+- **Package:** `Microsoft.Data.SqlClient` (6.x)
+- **Rationale:** The reference-stack data-access strategy. Direct `SqlCommand`/`SqlDataReader` with **zero runtime reflection**, so it is fully Native-AOT-compatible where EF Core and Dapper are not. Every query and command calls a stored procedure named `{Entity}_{Verb}` (`CommandType.StoredProcedure`) — never runtime-built SQL text. Rows map by column index in an aggregate's `Rehydrate(...)`. Repository *interfaces* live in the Domain; a scoped `UnitOfWork` owns the `SqlConnection`/`SqlTransaction` so the aggregate write and the outbox row commit atomically. See ADR-003 and the `architecture-advisor` skill.
+- **When NOT to use:** On the non-AOT fallback path with a thin CRUD domain, where EF Core's productivity outweighs the AOT constraint — use EF Core instead.
+
+### Entity Framework Core (Fallback Path — Not AOT)
 
 - **Package:** `Microsoft.EntityFrameworkCore` (10.x), provider package (e.g., `Microsoft.EntityFrameworkCore.SqlServer`, `Npgsql.EntityFrameworkCore.PostgreSQL`)
-- **Rationale:** First-party ORM with LINQ-to-SQL translation, migrations, change tracking, interceptors, and deep ASP.NET Core integration. Best productivity-to-performance ratio for most applications. See ADR-003.
-- **When NOT to use:** For read-heavy reporting dashboards where raw SQL or Dapper gives simpler, faster queries. For bulk insert/update scenarios (use EF Core bulk extensions or raw SQL). If your database is not relational (use the appropriate NoSQL SDK). If you are writing a performance-critical hot path measured in microseconds.
+- **Rationale:** First-party ORM with LINQ-to-SQL translation, migrations, change tracking, interceptors, and deep ASP.NET Core integration. Best productivity for the **simpler fallback path** (short-lived MVPs, thin CRUD domains with no AOT/cold-start requirement). See ADR-003 and the `ef-core` skill.
+- **When NOT to use:** On the AOT reference stack — EF Core's AOT support is incomplete (model building and query translation lean on reflection). Use `Microsoft.Data.SqlClient` + stored procedures there. Also avoid for read-heavy reporting where raw SQL is simpler, and bulk insert/update (use `ExecuteUpdate`/`ExecuteDelete` or raw SQL).
 
 ---
 
@@ -96,11 +102,17 @@ The version ranges below (e.g., "13.x") indicate the **minimum recommended major
 - **Rationale:** The default test framework for .NET. v3 brings a new architecture with improved parallel execution, `IAsyncLifetime` improvements, and better diagnostics. Used by the .NET team itself.
 - **When NOT to use:** If your team has an existing large NUnit or MSTest suite and migration cost outweighs benefits.
 
-### Testcontainers
+### WebApplicationFactory + Handwritten In-Memory Fakes (Recommended Default)
 
-- **Package:** `Testcontainers` (4.x), plus module packages (e.g., `Testcontainers.PostgreSql`, `Testcontainers.MsSql`)
-- **Rationale:** Spin up real databases, message brokers, and other infrastructure in Docker for integration tests. No more shared test databases or mocking infrastructure. Deterministic, isolated, CI-friendly.
-- **When NOT to use:** In CI environments without Docker support. For pure unit tests where an in-memory provider or mock is faster and sufficient. If test execution time is critical and container startup latency (even a few seconds) is unacceptable.
+- **Package:** `Microsoft.AspNetCore.Mvc.Testing` (10.x) — `WebApplicationFactory<Program>`
+- **Rationale:** The reference stack's testing strategy. Run the **real HTTP pipeline** (routing, middleware, serialization, DI wiring) in-process over **handwritten in-memory fakes** (`InMemoryProductRepository` enforcing real behaviour like SKU uniqueness, `FakeUnitOfWork` exposing `SaveCallCount`, `FakeOutboxRepository`). Runs in milliseconds — no database, no network — and catches wiring bugs unit tests miss. Because the stack uses ADO.NET + stored procedures, there is no ORM in-memory provider to lean on, so fakes are written by hand; the compiler keeps them in sync with the interfaces. **Key lesson:** a factory that swaps fakes (`RemoveAll<IHostedService>()`/`RemoveAll<IHealthCheck>()`) never exercises the real `BackgroundService`/`IHealthCheck`/DI graph — test those directly (build `AddInfrastructure()` with `validateScopes:true` and resolve `IHostedService`; construct health-check classes in isolation).
+- **When NOT to use:** When you specifically need to verify real SQL/stored-proc behaviour — add a small number of Testcontainers-backed tests for that (below).
+
+### Testcontainers (Fallback / Targeted DB Tests Only)
+
+- **Package:** `Testcontainers` (4.x), plus module packages (e.g., `Testcontainers.MsSql`, `Testcontainers.PostgreSql`)
+- **Rationale:** Spin up a real database or broker in Docker. On the reference stack, reserve this for a **thin layer of tests that must exercise real stored procedures / SQL**, not as the default integration-test mechanism (handwritten fakes + `WebApplicationFactory` cover the bulk). On the EF Core fallback path it is the way to test against a real provider rather than the EF in-memory provider.
+- **When NOT to use:** As the default for every integration test — container startup latency and Docker dependency make it a poor fit for the fast, in-process fake-backed suite. In CI environments without Docker support.
 
 ### Verify
 
@@ -124,19 +136,25 @@ The version ranges below (e.g., "13.x") indicate the **minimum recommended major
 
 ## Messaging / Event Bus
 
-### Wolverine (Recommended Default)
+### Azure.Messaging.ServiceBus + Transactional Outbox (Recommended Default)
+
+- **Package:** `Azure.Messaging.ServiceBus` (7.x), with a hand-written transactional outbox + CDC processor
+- **Rationale:** The reference stack never dual-writes. Command handlers write the integration-event payload to `dbo.OutboxMessages` in the **same SQL transaction** as the domain change; a `BackgroundService` reads new rows via SQL Server Change Data Capture (checkpointed by LSN) and publishes to Service Bus behind a Polly resilience pipeline (timeout → circuit breaker → retry). The raw `Azure.Messaging.ServiceBus` client is AOT-friendly and gives full control over the publish path. At-least-once delivery + broker dedup + idempotent consumers cover re-delivery. See the `messaging` and `resilience` skills.
+- **When NOT to use:** If a heavyweight bus abstraction (sagas, state machines) genuinely earns its keep on a non-AOT service — then weigh the libraries below against their AOT caveats.
+
+### Wolverine (Fallback — AOT caveat)
 
 - **Package:** `WolverineFx` (3.x), transport packages (e.g., `WolverineFx.RabbitMQ`, `WolverineFx.AzureServiceBus`)
 - **License:** MIT (free, no commercial restrictions)
-- **Rationale:** Modern message bus with built-in outbox, saga support, and direct integration with RabbitMQ/Azure Service Bus. Also doubles as an in-process mediator, letting you use a single library for both. Transport-agnostic, convention-based handlers, and source-generated dispatch for high performance. If you already use Wolverine as your mediator, this is the natural choice for messaging too.
-- **When NOT to use:** For very simple queue consumption where the raw Azure SDK or RabbitMQ client is sufficient. If your team is heavily invested in MassTransit patterns (state machines, consumer definitions) and migration cost is not justified.
+- **Rationale:** Message bus with a built-in outbox and saga support that doubles as an in-process mediator. **AOT caveat:** its convention-based handler discovery and runtime code generation are not aligned with the Native-AOT reference stack — treat it as a non-AOT fallback and validate an AOT publish first.
+- **When NOT to use:** On the AOT reference stack (use the outbox + CDC + Service Bus approach above). For very simple queue consumption where the raw Service Bus client is sufficient.
 
-### MassTransit (Commercial License from v9)
+### MassTransit (Fallback — Commercial License from v9, AOT caveat)
 
 - **Package:** `MassTransit` (9.x), transport packages (e.g., `MassTransit.RabbitMQ`, `MassTransit.Azure.ServiceBus.Core`)
 - **License:** **Commercial license required from v9** (released Q1 2026). v8 remains Apache 2.0 with security patches through end of 2026.
-- **Rationale:** The most mature message bus abstraction for .NET. Transactional outbox, sagas, state machines, retry policies, and dead-letter handling built in. Excellent Aspire integration. Consider if your organization already has a MassTransit license or is on v8 and plans to stay.
-- **When NOT to use:** For new projects — use Wolverine instead (MIT, similar capabilities). If you are using Wolverine for both mediator and messaging (avoid two overlapping abstractions). If you only need simple in-process pub/sub.
+- **Rationale:** The most mature message bus abstraction for .NET — sagas, state machines, retry, dead-letter. **AOT caveat:** relies on runtime reflection and convention scanning, so it is not part of the AOT reference stack.
+- **When NOT to use:** On the AOT reference stack. For new projects generally — prefer the outbox + CDC + Service Bus approach; reach for MassTransit only on a non-AOT service that already depends on its saga/state-machine features.
 
 ---
 
@@ -198,11 +216,11 @@ The version ranges below (e.g., "13.x") indicate the **minimum recommended major
 
 ## DI Extras
 
-### Scrutor
+### Scrutor (Fallback Only — Assembly Scanning Is AOT-Hostile)
 
 - **Package:** `Scrutor` (5.x)
-- **Rationale:** Assembly scanning and decoration for `Microsoft.Extensions.DependencyInjection`. Register all implementations of an interface with a single call. Decorator pattern support without manual wrapper classes.
-- **When NOT to use:** For small projects with fewer than 10 services where explicit registration is clearer. If you are using a full DI container (Autofac, Lamar) that already has scanning and decoration built in.
+- **Rationale:** Assembly scanning and decoration for `Microsoft.Extensions.DependencyInjection` — register all implementations of an interface with one call. **AOT caveat:** the scanning is reflection-based (`Assembly.GetTypes()`) and is not compatible with the Native-AOT reference stack, which requires explicit compile-time registration. Use it only on the non-AOT fallback path.
+- **When NOT to use:** On the AOT reference stack — register services explicitly instead. For small projects where explicit registration is clearer anyway, or with a full DI container (Autofac, Lamar) that already scans.
 
 ---
 

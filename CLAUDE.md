@@ -10,7 +10,7 @@ dotnet-claude-kit is an opinionated Claude Code companion for .NET developers. I
 
 - **Guided over prescriptive** — We ask the right questions, then recommend the best approach with clear rationale
 - **Modern .NET only** — Target .NET 10 and C# 14. No legacy patterns, no backwards compatibility with .NET Framework
-- **Architecture-aware** — We support VSA, Clean Architecture, DDD, and Modular Monolith with an advisor skill that recommends the best fit (see ADR-005)
+- **One reference stack** — The kit standardizes on a single opinionated reference architecture for new long-lived services: Native-AOT Clean Architecture (four layers) + tactical DDD + CQRS via source-generated Mediator + Result pattern + ADO.NET/stored procedures + transactional outbox. The architecture-advisor skill prescribes it and explains when to deviate. VSA + EF Core is the documented *simpler fallback* for short-lived/thin-domain/non-AOT apps — never a co-equal default (see ADR-005)
 - **Token-conscious** — Every file respects context window limits. Skills max at 400 lines
 - **Practical over theoretical** — Every recommendation includes a code example and a "why"
 
@@ -44,8 +44,8 @@ description: >
 - **Maximum 400 lines** — Every line must earn its place. Respect token budgets.
 - **Every recommendation has a "why"** — No bare rules without justification
 - **Code examples must be modern C#** — Primary constructors, collection expressions, file-scoped namespaces, records
-- **No Swashbuckle** — Use built-in .NET OpenAPI support
-- **No repository pattern over EF Core** — Use DbContext directly
+- **No Swashbuckle** — Use built-in .NET OpenAPI support (+ Scalar)
+- **Data access is ADO.NET + stored procedures** — Repository interfaces in Domain, scoped `UnitOfWork`; EF Core `DbContext`-direct is the fallback path only
 - **`TimeProvider` over `DateTime.Now`** — Always
 
 ## Agent Structure
@@ -127,7 +127,7 @@ description: >
 
 ## Rule Structure
 
-Rules live at `rules/dotnet/<rule-name>.md`. Rules are always loaded into context.
+Rules live at `.claude/rules/<rule-name>.md`. Rules are always loaded into context.
 
 ### Frontmatter Schema (Required)
 

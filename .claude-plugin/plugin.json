@@ -1,7 +1,7 @@
 {
   "name": "dotnet-claude-kit",
   "displayName": "dotnet Claude Kit",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "description": "The definitive Claude Code companion for .NET developers. 45 skills (including 14 slash-command workflows), 10 agents, 10 rules, 5 templates, 15 MCP tools, and automation hooks for modern .NET 10 / C# 14.",
   "author": {
     "name": "Mukesh Murugan",

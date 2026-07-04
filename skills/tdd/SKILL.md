@@ -2,10 +2,10 @@
 name: tdd
 description: >
   Guided test-driven development workflow for .NET 10 using xUnit v3,
-  WebApplicationFactory, Testcontainers, and Verify snapshots. Follows the
-  strict red-green-refactor cycle. Use when: "TDD", "test-driven", "let's TDD
-  this", "red green refactor", "write the test first", or when building a
-  feature with clear acceptance criteria.
+  WebApplicationFactory over handwritten in-memory fakes, and Verify snapshots.
+  Follows the strict red-green-refactor cycle. Use when: "TDD", "test-driven",
+  "let's TDD this", "red green refactor", "write the test first", or when
+  building a feature with clear acceptance criteria.
 ---
 
 # /tdd -- Red-Green-Refactor for .NET
@@ -20,7 +20,7 @@ minimum code to make it pass, then refactor with confidence.
 Every cycle uses the .NET testing stack:
 - **xUnit v3** -- Test framework with `[Fact]` and `[Theory]`
 - **WebApplicationFactory** -- Integration tests against the real HTTP pipeline
-- **Testcontainers** -- Real databases (PostgreSQL, SQL Server) in tests
+- **In-memory fakes** -- Handwritten fakes (`InMemoryProductRepository`, `FakeUnitOfWork`) that enforce the real contract; no Testcontainers, no real DB
 - **Verify** -- Snapshot testing for complex response structures
 - **FakeTimeProvider** -- Deterministic time in tests
 
@@ -78,7 +78,7 @@ Rewrite it.
 Write the minimum code to make the test pass. Do not add features, optimizations,
 or edge case handling. The goal is a green test, nothing more.
 
-- Create the endpoint, handler, request/response types, and EF config as needed
+- Create the endpoint, handler, request/response types, and the repository interface + stored-procedure call as needed
 - Use the simplest logic that satisfies the test assertion
 - Do not refactor yet -- ugly passing code is fine at this stage
 
@@ -122,8 +122,8 @@ Each cycle adds one behavior. Never combine multiple behaviors in a single cycle
 If the project lacks test infrastructure, set it up before the first cycle:
 
 1. Create test project with xUnit v3 and required packages
-2. Configure `WebApplicationFactory` with Testcontainers for the real database
-3. Add a shared fixture to avoid spinning up containers per test class
+2. Configure `WebApplicationFactory`, swapping the data-access boundary (`IProductRepository`, `IUnitOfWork`) for handwritten in-memory fakes that enforce the real contract
+3. Add a shared `IClassFixture<ApiFactory>` so the factory is built once per test class
 4. Verify the infrastructure with a simple health-check test
 
 ## Example
@@ -149,8 +149,9 @@ Implementing the minimum to make the search test pass...
 [implements, runs test, confirms pass]
 
 Cycle 1: Refactor phase
-The implementation works but the query could use a projection
-instead of loading full entities. Refactoring...
+The implementation works but the query handler could call a
+dedicated read stored proc returning a DTO instead of rehydrating
+the full aggregate. Refactoring...
 
 [refactors, runs full suite, all green]
 

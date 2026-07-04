@@ -1,19 +1,23 @@
 ---
 name: vertical-slice
 description: >
-  Vertical Slice Architecture (VSA) for .NET applications — one of several
-  supported architectures in dotnet-claude-kit. Covers feature folders, endpoint
-  grouping, and handler patterns for Mediator, Wolverine, and raw handler classes.
-  Load this skill when the architecture-advisor recommends VSA, when working in
-  an existing VSA codebase, when adding features to a feature-folder project,
-  or when discussing vertical slice patterns, feature folders, or handler patterns.
+  Vertical Slice Architecture (VSA) for .NET applications — the kit's SIMPLER
+  FALLBACK architecture (single-project, EF-Core-direct, non-AOT), NOT the reference
+  stack (AOT Clean + DDD + CQRS; see architecture-advisor). Covers feature folders,
+  endpoint registration, and handler patterns for source-generated Mediator, Wolverine,
+  and raw handler classes.
+  Load this skill only when the architecture-advisor recommends the VSA fallback,
+  when working in an existing VSA codebase, or when discussing vertical slice patterns,
+  feature folders, or handler patterns.
 ---
 
 # Vertical Slice Architecture (VSA)
 
+> **This is the simpler fallback path, not the kit's reference stack.** For new long-lived or AOT-targeted services the kit standardizes on **Native-AOT Clean Architecture + tactical DDD + CQRS** — see the `architecture-advisor` skill. Choose VSA only when Native AOT is not required and the domain is thin (short-lived MVP, CRUD-only). Even here, use source-generated `Mediator` (never MediatR) and register endpoints explicitly via `IEndpointRegistrar` — assembly-scanning discovery is not carried forward.
+
 ## Core Principles
 
-1. **Organize by feature, not by layer** — Each feature is a self-contained vertical slice containing its endpoint, handler, request/response types, and validation. No more jumping between Controllers/, Services/, Repositories/ folders.
+1. **Organize by feature, not by layer (fallback path)** — On this fallback path each feature is a self-contained vertical slice containing its endpoint, handler, request/response types, and validation, instead of jumping between Controllers/, Services/, Repositories/ folders. (The reference stack instead uses four layer projects with feature folders *inside* Application — see `architecture-advisor`.)
 2. **Minimize cross-feature coupling** — Features should not reference each other directly. Shared concerns go in a `Common/` or `Shared/` directory.
 3. **One file per feature is fine** — A simple CRUD endpoint doesn't need 5 files spread across layers. Start with everything in one file, extract only when complexity demands it.
 4. **The handler is the unit of work** — Each handler does one thing. No god-services with 20 methods.
@@ -46,9 +50,9 @@ src/
     Program.cs
 ```
 
-### Pattern A: Mediator Handlers (Recommended Default)
+### Pattern A: Source-Generated Mediator Handlers (Required for New / AOT Work)
 
-Source-generated mediator — MIT licensed, no reflection, Native AOT compatible. Uses `IRequest<T>` / `IRequestHandler<TRequest, TResponse>` with pipeline behaviors. Near-identical API to MediatR but faster and free. Package: `Mediator.Abstractions` + `Mediator.SourceGenerator`.
+Source-generated mediator (martinothamar) — MIT licensed, no reflection, Native AOT compatible. Uses `IRequest<T>` / `IRequestHandler<TRequest, TResponse>` with pipeline behaviors. Near-identical API to MediatR but faster and free. Package: `Mediator.Abstractions` + `Mediator.SourceGenerator` (analyzer in the composition-root/API project only). This is the required mediation choice for any new or AOT-targeted code — never MediatR (reflection, IL2026/IL3050, now commercially licensed).
 
 ```csharp
 // Features/Orders/CreateOrder.cs
@@ -90,11 +94,13 @@ public static class CreateOrder
 
 // Registration in Program.cs or module DI
 builder.Services.AddMediator();
+builder.Services.AddSingleton<IEndpointRegistrar, OrderEndpoints>();
+// ...then loop in Program.cs: foreach (var r in app.Services.GetServices<IEndpointRegistrar>()) r.Register(app);
 
-// Features/Orders/OrderEndpoints.cs — auto-discovered via IEndpointGroup
-public sealed class OrderEndpoints : IEndpointGroup
+// Features/Orders/OrderEndpoints.cs — registered explicitly via IEndpointRegistrar (no assembly scanning)
+public sealed class OrderEndpoints : IEndpointRegistrar
 {
-    public void Map(IEndpointRouteBuilder app)
+    public void Register(IEndpointRouteBuilder app)
     {
         var group = app.MapGroup("/api/orders").WithTags("Orders");
 
@@ -287,10 +293,10 @@ Features/Orders/CancelOrder.cs
 
 | Scenario | Recommendation |
 |----------|---------------|
-| New project (default) | Pattern A — Mediator (source-generated, MIT, fast) |
-| Need mediator + messaging in one lib | Pattern B — Wolverine (also handles events/queues) |
+| New / AOT-targeted code (required) | Pattern A — source-generated Mediator (MIT, no reflection) |
+| Need mediator + messaging in one lib (non-AOT) | Pattern B — Wolverine (convention-based; verify AOT before use) |
 | Want full control, no dependencies | Pattern C — Raw handler classes |
-| Existing MediatR codebase with license | Keep MediatR if licensed; otherwise migrate to Mediator (near-identical API) |
+| Existing MediatR codebase with license | Keep MediatR only in that legacy code; migrate to source-generated Mediator for anything new or AOT-targeted (near-identical API) |
 | Monolith growing complex | Add module boundaries, keep VSA within each module |
 | Simple CRUD feature | Single file: request + handler + endpoint |
 | Complex feature (saga, events) | Multiple files in feature folder, still colocated |

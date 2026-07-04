@@ -206,7 +206,7 @@ When starting a new session, the system:
 1. Loads `CLAUDE.md` and any `MEMORY.md` for project context
 2. Checks for handoff notes in `.claude/handoff.md` from the previous session
 3. Loads instincts from `.claude/instincts.json`
-4. Makes rules from `rules/dotnet/` available (always-apply)
+4. Makes rules from `.claude/rules/` available (always-apply)
 
 ### Mid-Session Checkpointing
 

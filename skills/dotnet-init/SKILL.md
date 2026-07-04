@@ -56,19 +56,26 @@ Load the `architecture-advisor` skill and ask targeted questions:
 1. **Domain complexity** — CRUD-heavy, moderate business rules, or rich domain?
 2. **Team size** — Solo, small team, or large team?
 3. **Module boundaries** — Single deployable or multiple bounded contexts?
-4. **Existing patterns** — (existing projects only) Detect conventions via `convention-learner` skill
+4. **Cold-start / AOT** — Does this need Native AOT (scale-to-zero, sub-100ms cold start, low memory)?
+5. **Existing patterns** — (existing projects only) Detect conventions via `convention-learner` skill
 
-→ Recommend: VSA, Clean Architecture, DDD, or Modular Monolith with rationale.
+→ **Default recommendation: Native-AOT Clean Architecture (four layers) + tactical DDD**
+  — the kit's reference stack. Recommend VSA + EF Core **only** when the user
+  explicitly chooses the simpler fallback (thin CRUD, short-lived MVP, no AOT
+  requirement). Give the rationale either way.
 
 ### Step 3: Tech Stack Selection
 
-Ask about specific technology choices:
+Ask about specific technology choices (reference-stack defaults in bold):
 
-- **Database**: PostgreSQL, SQL Server, SQLite, or none yet
-- **Auth**: JWT, OIDC, Cookie, or none yet
+- **Native AOT**: **Yes — `PublishAot=true`, `CreateSlimBuilder`, zero runtime reflection** (default), or No (fallback stack)
+- **Data-access style**: **ADO.NET + stored procedures** (default, AOT-safe) or EF Core `DbContext`-direct (fallback only; EF AOT support is incomplete)
+- **Serialization**: **Source-generated `System.Text.Json` (`JsonSerializerContext` per boundary)** — never reflection-based `JsonSerializer.Serialize<T>` under AOT
+- **Database**: SQL Server (default — `Microsoft.Data.SqlClient`), PostgreSQL, SQLite, or none yet
+- **Auth**: **Entra ID JWT Bearer** (default), OIDC, Cookie, or none yet
 - **Caching**: HybridCache, Redis, or none yet
-- **Messaging**: Wolverine, MassTransit, or none yet
-- **Testing**: Confirm xUnit + Testcontainers defaults
+- **Messaging**: Transactional outbox + CDC → Service Bus (default). Flag **Wolverine / MassTransit as non-AOT** (reflection-based) — only for the fallback stack
+- **Testing**: Confirm **xUnit v3 + handwritten in-memory fakes + `WebApplicationFactory`** (not Testcontainers; real DB only on the EF fallback path)
 
 ### Step 4: Generate CLAUDE.md
 
@@ -103,10 +110,10 @@ Load the appropriate template from `templates/` as a base, then customize:
 User: /dotnet-init
 
 Claude: Detected:
-  - Solution: MyApp.slnx (3 projects)
+  - Solution: MyApp.slnx (4 projects — Domain/Application/Infrastructure/Api)
   - SDK: Microsoft.NET.Sdk.Web → Web API
-  - Database: PostgreSQL (from connection string)
-  - Auth: JWT (from appsettings)
+  - Database: SQL Server (from connection string)
+  - Auth: Entra ID JWT (from appsettings)
 
   1. Domain complexity? [CRUD-heavy / Moderate / Rich domain]
   > Moderate
@@ -114,8 +121,13 @@ Claude: Detected:
   2. Team size? [Solo / Small / Large]
   > Small
 
-  Recommendation: Vertical Slice Architecture
-  Generated: ./CLAUDE.md (MyApp + VSA + PostgreSQL + JWT)
+  3. Native AOT / cold-start requirement? [Yes / No]
+  > Yes
+
+  Recommendation: Native-AOT Clean Architecture (four layers) + tactical DDD
+    — data access via ADO.NET + stored procedures, source-gen Mediator,
+      IEndpointRegistrar, transactional outbox.
+  Generated: ./CLAUDE.md (MyApp + AOT Clean+DDD + SQL Server + Entra ID)
   Run /health-check to see your baseline.
 ```
 
@@ -133,16 +145,23 @@ Claude: No .sln or .csproj found. Let's set up a new project.
   > OrderService
 
   3. Domain complexity? [CRUD-heavy / Moderate / Rich domain]
-  > CRUD-heavy
+  > Rich domain
 
-  Recommendation: Vertical Slice Architecture
+  4. Native AOT / cold-start requirement? [Yes / No]
+  > Yes
+
+  Recommendation: Native-AOT Clean Architecture (four layers) + tactical DDD
+    (data access: ADO.NET + stored procedures; source-gen Mediator; outbox)
 
   Creating solution...
   → dotnet new sln -n OrderService
-  → dotnet new web -n OrderService.Api -o src/OrderService.Api
-  → dotnet new xunit -n OrderService.Tests -o tests/OrderService.Tests
-  → Directory.Build.props with .NET 10 defaults
-  → Generated: ./CLAUDE.md (OrderService + VSA + scaffold-ready)
+  → dotnet new classlib -n OrderService.Domain         -o src/OrderService.Domain
+  → dotnet new classlib -n OrderService.Application     -o src/OrderService.Application
+  → dotnet new classlib -n OrderService.Infrastructure  -o src/OrderService.Infrastructure
+  → dotnet new web      -n OrderService.Api             -o src/OrderService.Api   (CreateSlimBuilder, PublishAot)
+  → dotnet new xunit    -n OrderService.Tests           -o tests/OrderService.Tests
+  → Directory.Build.props with .NET 10 + AOT defaults (IsAotCompatible, IsTrimmable, LangVersion=preview)
+  → Generated: ./CLAUDE.md (OrderService + AOT Clean+DDD + scaffold-ready)
 
   Run /scaffold to add your first feature.
 ```

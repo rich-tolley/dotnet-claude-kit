@@ -14,9 +14,10 @@ description: >
 ## Core Principles
 
 1. **Constructor injection is the default** — Inject dependencies through the constructor (primary constructors make this clean). No service locator, no property injection.
-2. **Match lifetimes carefully** — A singleton must never depend on a scoped or transient service. This is the most common DI bug.
-3. **Register interfaces, resolve interfaces** — Register `services.AddScoped<IOrderService, OrderService>()`, not the concrete type.
-4. **Keyed services for strategy pattern** — .NET 8+ keyed services replace manual factory patterns for selecting between implementations.
+2. **Register explicitly, never by scanning** — On the AOT stack write each `services.AddScoped<IFoo, Foo>()` by hand. Scrutor-style assembly scanning is reflection-based and AOT-hostile — the trimmer strips the scan and registrations silently vanish. A dozen explicit lines are trim-safe and greppable.
+3. **A Singleton must never consume a Scoped service** — This is the most common DI bug and the host throws at startup when scope validation is on. A `BackgroundService` is a Singleton; to use scoped services (repositories, `UnitOfWork`) it injects `IServiceScopeFactory` and creates a scope per unit of work.
+4. **Register interfaces, resolve interfaces** — Register `services.AddScoped<IOrderRepository, OrderRepository>()`, not the concrete type.
+5. **Keyed services for strategy pattern** — .NET 8+ keyed services replace manual factory patterns for selecting between implementations.
 
 ## Patterns
 
@@ -59,14 +60,14 @@ public interface IOrderService
     Task<Result<Order>> CreateAsync(CreateOrderRequest request, CancellationToken ct);
 }
 
-public class OrderService(AppDbContext db, TimeProvider clock) : IOrderService
+public class OrderService(IOrderRepository orders, IUnitOfWork uow, TimeProvider clock) : IOrderService
 {
     public async Task<Result<Order>> CreateAsync(CreateOrderRequest request, CancellationToken ct)
     {
-        var order = Order.Create(request, clock.GetUtcNow());
-        db.Orders.Add(order);
-        await db.SaveChangesAsync(ct);
-        return Result.Success(order);
+        var order = Order.Place(request.CustomerId, clock.GetUtcNow());
+        await orders.AddAsync(order, ct);
+        await uow.SaveChangesAsync(ct);
+        return order;
     }
 }
 
@@ -83,23 +84,31 @@ public class LoggingOrderService(IOrderService inner, ILogger<LoggingOrderServic
     }
 }
 
-// Registration with Scrutor
-builder.Services.AddScoped<IOrderService, OrderService>();
-builder.Services.Decorate<IOrderService, LoggingOrderService>();
+// Registration — manual decoration via a factory (AOT-safe; Scrutor's .Decorate() uses reflection)
+builder.Services.AddScoped<OrderService>();
+builder.Services.AddScoped<IOrderService>(sp =>
+    new LoggingOrderService(sp.GetRequiredService<OrderService>(), sp.GetRequiredService<ILogger<LoggingOrderService>>()));
 ```
 
-### Registration by Convention (Scrutor)
+### Explicit Registration via a Feature Extension
+
+There is no convention-based auto-registration on the AOT stack — Scrutor's `Scan(...)` walks assemblies with reflection, which the trimmer removes. Group registrations in a per-layer/per-feature extension method so `Program.cs` stays thin and every binding is visible to the trimmer.
 
 ```csharp
-// Auto-register all services matching a convention
-builder.Services.Scan(scan => scan
-    .FromAssemblyOf<Program>()
-    .AddClasses(classes => classes.AssignableTo<ITransientService>())
-    .AsImplementedInterfaces()
-    .WithTransientLifetime()
-    .AddClasses(classes => classes.AssignableTo<IScopedService>())
-    .AsImplementedInterfaces()
-    .WithScopedLifetime());
+// Infrastructure/DependencyInjection.cs — one explicit line per service
+public static IServiceCollection AddInfrastructure(this IServiceCollection services, IConfiguration config)
+{
+    var connectionString = config.GetConnectionString("Sql")!;
+    services.AddSingleton(new ConnectionFactory(connectionString));
+    services.AddScoped<IUnitOfWork>(_ => new UnitOfWork(connectionString));
+    services.AddScoped<IOrderRepository, OrderRepository>();
+    services.AddScoped<IOutboxRepository, OutboxRepository>();
+    services.AddHostedService<OutboxRelay>();          // Singleton background publisher
+    return services;
+}
+
+// Program.cs
+builder.Services.AddInfrastructure(builder.Configuration);
 ```
 
 ### Factory Pattern
@@ -107,13 +116,16 @@ builder.Services.Scan(scan => scan
 When you need runtime logic to select an implementation.
 
 ```csharp
+// Register the concrete types explicitly, then select — no ActivatorUtilities (reflection, AOT-hostile)
+builder.Services.AddScoped<StripeProcessor>();
+builder.Services.AddScoped<PayPalProcessor>();
 builder.Services.AddScoped<IPaymentProcessor>(sp =>
 {
     var config = sp.GetRequiredService<IOptions<PaymentOptions>>().Value;
     return config.Provider switch
     {
-        "stripe" => ActivatorUtilities.CreateInstance<StripeProcessor>(sp),
-        "paypal" => ActivatorUtilities.CreateInstance<PayPalProcessor>(sp),
+        "stripe" => sp.GetRequiredService<StripeProcessor>(),
+        "paypal" => sp.GetRequiredService<PayPalProcessor>(),
         _ => throw new InvalidOperationException($"Unknown payment provider: {config.Provider}")
     };
 });
@@ -137,20 +149,25 @@ public class TokenService(IOptions<JwtOptions> options)
 
 ## Anti-patterns
 
-### Don't Capture Scoped Services in Singletons
+### A Singleton / BackgroundService Consuming a Scoped Service
 
 ```csharp
-// BAD — DbContext is scoped, captured by singleton = memory leak + stale data
-builder.Services.AddSingleton<OrderCache>(); // depends on AppDbContext
+// BAD — a BackgroundService is a Singleton; the scoped UnitOfWork/repository can't be constructor-injected.
+// With scope validation on, the host throws at startup; without it, you leak a captive scope and stale data.
+public sealed class OutboxRelay(IUnitOfWork uow, IOutboxRepository outbox) : BackgroundService { }
 
-// GOOD — use IServiceScopeFactory in singleton
-public class OrderCache(IServiceScopeFactory scopeFactory)
+// GOOD — inject IServiceScopeFactory and create a scope per unit of work
+public sealed class OutboxRelay(IServiceScopeFactory scopes) : BackgroundService
 {
-    public async Task<Order?> GetAsync(Guid id)
+    protected override async Task ExecuteAsync(CancellationToken ct)
     {
-        await using var scope = scopeFactory.CreateAsyncScope();
-        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
-        return await db.Orders.FindAsync(id);
+        while (!ct.IsCancellationRequested)
+        {
+            using var scope = scopes.CreateScope();
+            var outbox = scope.ServiceProvider.GetRequiredService<IOutboxRepository>();
+            // ... one batch of work inside this scope, then it disposes ...
+            await Task.Delay(TimeSpan.FromSeconds(1), ct);
+        }
     }
 }
 ```
@@ -158,8 +175,8 @@ public class OrderCache(IServiceScopeFactory scopeFactory)
 ### Don't Register Everything as Singleton
 
 ```csharp
-// BAD — making a service singleton when it holds mutable state
-builder.Services.AddSingleton<OrderService>(); // has DbContext dependency
+// BAD — making a service singleton when it depends on scoped state (repository / UnitOfWork)
+builder.Services.AddSingleton<OrderService>();
 
 // GOOD — match the lifetime to the service's needs
 builder.Services.AddScoped<OrderService>();
@@ -171,9 +188,10 @@ builder.Services.AddScoped<OrderService>();
 |----------|---------------|
 | Stateless service | Scoped (default) or Transient |
 | Configuration / cache | Singleton |
-| DbContext | Scoped (registered by `AddDbContext`) |
+| Repository / `UnitOfWork` | Scoped |
+| Scoped service needed inside a Singleton/BackgroundService | Inject `IServiceScopeFactory`, scope per unit of work |
 | Multiple implementations | Keyed services (strategy pattern) |
-| Cross-cutting behavior | Decorator pattern |
-| Convention-based registration | Scrutor |
-| Runtime implementation selection | Factory delegate |
+| Cross-cutting behavior | Manual decorator via factory (no Scrutor) |
+| Grouping registrations | Explicit `AddXxx()` extension method (no assembly scanning) |
+| Runtime implementation selection | Factory delegate over explicitly-registered types |
 | Strongly-typed config | `AddOptions<T>().BindConfiguration()` |

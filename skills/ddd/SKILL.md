@@ -17,7 +17,7 @@ description: >
 2. **Value objects over primitives** — Replace primitive obsession with value objects. `Money`, `EmailAddress`, `OrderNumber` are not strings — they carry validation, equality, and behavior. Use C# records for immutable value objects.
 3. **Domain events decouple side effects** — When something meaningful happens in the domain (OrderPlaced, PaymentReceived), raise a domain event. Side effects (send email, update read model, notify another aggregate) subscribe to these events. The aggregate stays focused on its own rules.
 4. **Aggregate root is the sole entry point** — External code accesses an aggregate only through its root entity. Child entities are never loaded or modified independently. The root enforces all invariants for the entire aggregate.
-5. **Repositories persist aggregates, not entities** — One repository per aggregate root. The repository loads and saves the entire aggregate as a unit. No repository for child entities. The Infrastructure implementation uses `DbContext` internally — this is a DDD tactical pattern for aggregate boundaries, not a generic CRUD wrapper.
+5. **Repositories persist aggregates, not entities** — One repository per aggregate root, loading and saving the whole aggregate as a unit. No repository for child entities. The repository **interface lives in Domain**; the Infrastructure implementation uses ADO.NET + stored procedures (never EF Core — its AOT support is incomplete) and reconstructs aggregates via `Rehydrate()`.
 
 ## Patterns
 
@@ -31,7 +31,7 @@ public sealed class Order : AggregateRoot
 {
     private readonly List<OrderLine> _lines = [];
 
-    private Order() { } // EF Core
+    private Order() { } // rehydration only
 
     public OrderNumber Number { get; private set; } = null!;
     public CustomerId CustomerId { get; private set; }
@@ -131,9 +131,9 @@ public sealed record Money
 // sealed record, constructor validation, no public setters
 ```
 
-### Strongly-Typed IDs with EF Core Converters
+### Strongly-Typed IDs
 
-Prevent mixing up GUIDs from different entities:
+Prevent mixing up GUIDs from different entities. These are plain `readonly record struct`s — no framework attributes, so they stay AOT-clean and reference-free in Domain:
 
 ```csharp
 // Domain/Common/StronglyTypedId.cs
@@ -152,84 +152,70 @@ public readonly record struct OrderNumber(string Value)
 {
     public override string ToString() => Value;
 }
-
-// Infrastructure/Persistence/Configurations/OrderConfiguration.cs
-public class OrderConfiguration : IEntityTypeConfiguration<Order>
-{
-    public void Configure(EntityTypeBuilder<Order> builder)
-    {
-        builder.HasKey(o => o.Id);
-
-        builder.Property(o => o.CustomerId)
-            .HasConversion(id => id.Value, value => new CustomerId(value));
-
-        builder.Property(o => o.Number)
-            .HasConversion(n => n.Value, value => new OrderNumber(value))
-            .HasMaxLength(50);
-
-        builder.ComplexProperty(o => o.Total, money =>
-        {
-            money.Property(m => m.Amount).HasColumnName("Total").HasPrecision(18, 2);
-            money.Property(m => m.Currency).HasColumnName("Currency").HasMaxLength(3);
-        });
-
-        builder.HasMany(o => o.Lines).WithOne().HasForeignKey("OrderId");
-        builder.Navigation(o => o.Lines).AutoInclude();
-    }
-}
 ```
 
-### Domain Event Dispatching
+### Aggregate Materialization from ADO.NET
 
-Raise events in the aggregate, dispatch in SaveChangesAsync:
+There is no EF Core value-converter or `IEntityTypeConfiguration` — the repository reads a stored-procedure result and calls a `static Rehydrate()` factory that maps columns **by index** and wraps primitives back into value objects and strongly-typed IDs. `Rehydrate()` reconstructs a row that was valid when it was stored, so it raises no events and runs no invariant checks (unlike `Place()`).
+
+```csharp
+// Domain/Orders/Order.cs — sits alongside the Place() factory
+public static Order Rehydrate(
+    OrderId id, CustomerId customerId, OrderNumber number,
+    OrderStatus status, Money total, DateTimeOffset placedAt, IEnumerable<OrderLine> lines)
+{
+    var order = new Order { Id = id, CustomerId = customerId, Number = number, Status = status, PlacedAt = placedAt };
+    order._lines.AddRange(lines);
+    order.Total = total;
+    return order;   // no RaiseDomainEvent — already-persisted state
+}
+
+// Infrastructure/Persistence/OrderRepository.cs — map by column index
+await using var reader = await cmd.ExecuteReaderAsync(ct);
+if (!await reader.ReadAsync(ct)) return null;
+
+return Order.Rehydrate(
+    new OrderId(reader.GetGuid(0)),
+    new CustomerId(reader.GetGuid(1)),
+    new OrderNumber(reader.GetString(2)),
+    (OrderStatus)reader.GetInt32(3),
+    new Money(reader.GetDecimal(4), reader.GetString(5)),
+    reader.GetDateTimeOffset(6),
+    lines);
+```
+
+Why column-index mapping: it is reflection-free (Dapper's name-based mapping is not AOT-safe) and the fastest path from a data reader to an object. The stored proc owns the column order — the DBA contract and the `Rehydrate()` signature move together.
+
+### Domain Events and the Transactional Outbox
+
+Aggregates raise domain events; the command handler drains them and writes each as a row to the outbox table **in the same SQL transaction** as the aggregate change. A separate `BackgroundService` (SQL Server CDC, checkpointed by LSN) publishes them to the broker later. Never publish to the broker in the handler — that is a dual-write and loses events on partial failure.
 
 ```csharp
 // Domain/Common/AggregateRoot.cs
 public abstract class AggregateRoot : Entity
 {
     private readonly List<IDomainEvent> _domainEvents = [];
-
     public IReadOnlyList<IDomainEvent> DomainEvents => _domainEvents.AsReadOnly();
-
     protected void RaiseDomainEvent(IDomainEvent domainEvent) => _domainEvents.Add(domainEvent);
-
     public void ClearDomainEvents() => _domainEvents.Clear();
 }
 
-// INotification comes from the MIT-licensed Mediator package (not MediatR —
-// see the packages rule). Use a plain marker interface if you don't use a mediator.
-public interface IDomainEvent : INotification
-{
-    DateTimeOffset OccurredAt { get; }
-}
+// A plain marker interface — no INotification/mediator coupling on the AOT stack.
+// A non-positional DomainEvent base stamps EventId/OccurredAt in its constructor.
+public interface IDomainEvent { Guid EventId { get; } DateTimeOffset OccurredAt { get; } }
 
-// Domain/Orders/Events/OrderPlaced.cs
-public sealed record OrderPlaced(Guid OrderId, CustomerId CustomerId, DateTimeOffset PlacedAt) : IDomainEvent
-{
-    public DateTimeOffset OccurredAt => PlacedAt;
-}
+// Domain/Orders/Events/OrderPlaced.cs — simple positional record
+public sealed record OrderPlaced(OrderId OrderId, CustomerId CustomerId, DateTimeOffset PlacedAt) : DomainEvent;
 
-// Infrastructure/Persistence/AppDbContext.cs
-public override async Task<int> SaveChangesAsync(CancellationToken ct = default)
-{
-    var aggregates = ChangeTracker.Entries<AggregateRoot>()
-        .Where(e => e.Entity.DomainEvents.Count > 0)
-        .Select(e => e.Entity)
-        .ToList();
-
-    var events = aggregates.SelectMany(a => a.DomainEvents).ToList();
-
-    var result = await base.SaveChangesAsync(ct);
-
-    foreach (var @event in events)
-        await _publisher.Publish(@event, ct);
-
-    foreach (var aggregate in aggregates)
-        aggregate.ClearDomainEvents();
-
-    return result;
-}
+// Application/Orders/Commands/CreateOrder/CreateOrderHandler.cs — write events to the outbox, then commit
+await orders.AddAsync(order, ct);
+foreach (var evt in order.DomainEvents)
+    await outbox.AddAsync(evt, ct);              // same connection + transaction as the aggregate write
+order.ClearDomainEvents();
+await uow.SaveChangesAsync(ct);                  // one atomic commit — aggregate + outbox rows
 ```
+
+The CDC relay and its resilience pipeline live in the **messaging** skill. Domain events stay in-process, same transaction; integration events cross services via the outbox.
 
 ### Domain Services
 
@@ -327,5 +313,5 @@ order.AddLine(productId, quantity, unitPrice);  // validates, recalculates
 | Domain events vs integration events | Domain events: within bounded context, same transaction. Integration events: cross-context, via message bus |
 | Strongly-typed IDs | Always for aggregate root IDs that cross boundaries. Optional for child entity IDs |
 | When NOT to use DDD | Simple CRUD, settings, audit logs, read models — use plain entities |
-| Repository vs DbContext | Repository per aggregate root for complex aggregates; IAppDbContext for simpler queries |
+| Persisting an aggregate | One repository per aggregate root (interface in Domain, ADO.NET impl in Infrastructure); read queries bypass it |
 | Domain services | Only when logic requires multiple aggregates or external data the aggregate should not know about |

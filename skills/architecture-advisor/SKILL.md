@@ -1,249 +1,241 @@
 ---
 name: architecture-advisor
 description: >
-  Architecture selection advisor for .NET applications. Asks structured questions
-  about domain complexity, team size, system lifetime, compliance, and integration
-  needs, then recommends the best-fit architecture: Vertical Slice, Clean Architecture,
-  DDD + Clean Architecture, or Modular Monolith.
+  The kit's reference architecture for new .NET 10 services: Native-AOT Clean
+  Architecture (four layers) + tactical DDD + CQRS via source-generated Mediator +
+  Result pattern + ADO.NET/stored procedures + transactional outbox. This is the
+  recommended default — the skill prescribes the stack, explains the reasoning, and
+  says when to deviate to something simpler.
   Load this skill when the user asks "which architecture", "choose architecture",
-  "set up project", "new project", "architecture decision", "restructure", or
-  "how should I organize". Always load BEFORE any architecture-specific skill.
+  "set up project", "new project", "how should I structure this", "restructure",
+  "AOT architecture", or before any architecture-specific skill (clean-architecture,
+  ddd, messaging). Always load BEFORE those.
 ---
 
 # Architecture Advisor
 
 ## Core Principles
 
-1. **Ask before recommending** — Never prescribe an architecture without understanding the project. Run the questionnaire first to gather context about domain, team, lifetime, and constraints.
-2. **Right-size the architecture** — The best architecture is the simplest one that handles the project's actual complexity. CRUD apps do not need DDD. Startups do not need Clean Architecture. Match complexity to real requirements, not aspirations.
-3. **Architecture is not permanent** — Every architecture has an evolution path. Start simple and add structure when complexity demands it. Document the decision so the team knows when to evolve.
-4. **Four supported architectures** — dotnet-claude-kit provides first-class patterns for Vertical Slice Architecture (VSA), Clean Architecture (CA), DDD + Clean Architecture, and Modular Monolith. Each has specific strengths and trade-offs.
+1. **Default to the reference stack** — For a new long-lived .NET 10 service, recommend **Native-AOT Clean Architecture + tactical DDD + CQRS (source-generated Mediator) + Result pattern + ADO.NET/stored procedures + transactional outbox**. It is proven in production and every other kit skill is written to fit it. Don't reinvent it per project; right-size *within* it.
+2. **AOT is the forcing function** — `PublishAot=true` is the constraint every other decision flows from: cold starts under 100 ms and a sub-30 MB memory baseline on Azure Container Apps, but **zero runtime reflection**. That single rule eliminates MediatR, EF Core, Dapper, Newtonsoft.Json, and reflection-based config — and mandates source generation for mediation, JSON, and endpoint wiring.
+3. **Dependencies point inward** — `Domain ← Application ← Infrastructure ← API`. Domain references *no NuGet packages*. Application references Domain only. The API is the only composition root. The rule is enforced structurally by project references, not by convention.
+4. **Errors are values, not exceptions** — Expected failures (not found, validation, conflict) return `Result<T>`; exceptions are reserved for the genuinely unexpected and caught once at the boundary. Explicit control flow, cheap, and greppable error codes.
+5. **Never dual-write** — A state change and its integration event commit in one SQL transaction via the outbox table. A background processor publishes to the broker afterwards. Writing to the database and the broker in the same code path loses or phantoms events.
+6. **Deviate deliberately** — If AOT is not a requirement and the domain is thin (short-lived MVP, CRUD-only, 1–3 devs), a single-project **Vertical Slice** app with EF Core is the legitimate fallback (see the `vertical-slice` skill). That is the exception; document why you took it.
 
-## The Architecture Questionnaire
+## When the Reference Stack Fits (and When to Simplify)
 
-Before recommending an architecture, ask questions across these 6 categories. Not every question applies to every project — skip irrelevant ones.
+| Signal | Reference stack | Simplify to VSA |
+|--------|----------------|-----------------|
+| System lifetime | 5+ years, product | < 2 years, MVP/prototype |
+| Domain complexity | Invariants across entities, ubiquitous language | Per-entity CRUD |
+| Cold-start / cost sensitivity | Scale-to-zero, serverless containers | Always-on, cost not driven by startup |
+| Integration events | Publishes events other services consume | No async integration |
+| Team | Comfortable with layered + DDD | Junior/mixed, speed over structure |
 
-### Category 1: Domain Complexity
-
-| # | Question | Low Signal | High Signal |
-|---|----------|-----------|-------------|
-| 1 | How many distinct business entities does the system manage? | < 10 entities | 20+ entities with relationships |
-| 2 | Do business rules involve multiple entities interacting? | Rules are per-entity CRUD | Complex invariants across entity groups |
-| 3 | Are there business workflows with multiple steps? | Simple request → response | Sagas, approval chains, state machines |
-| 4 | Do domain experts use specialized vocabulary? | Generic terms (create, update) | Ubiquitous language (underwrite, adjudicate) |
-
-### Category 2: Team & Organization
-
-| # | Question | Low Signal | High Signal |
-|---|----------|-----------|-------------|
-| 5 | How large is the development team? | 1-3 developers | 8+ developers, multiple teams |
-| 6 | Do different teams own different parts of the system? | Single team owns everything | Teams aligned to business domains |
-| 7 | What is the team's experience level with .NET? | Junior or mixed | Senior, experienced with patterns |
-
-### Category 3: System Lifetime & Scale
-
-| # | Question | Low Signal | High Signal |
-|---|----------|-----------|-------------|
-| 8 | Expected system lifetime? | < 2 years, MVP/prototype | 5+ years, long-lived product |
-| 9 | How many concurrent users or requests per second? | < 100 RPS | 1000+ RPS, variable load |
-| 10 | Will the system need to scale independently by feature area? | Uniform load | Hot spots need independent scaling |
-
-### Category 4: Regulatory & Compliance
-
-| # | Question | Low Signal | High Signal |
-|---|----------|-----------|-------------|
-| 11 | Are there audit trail or compliance requirements? | Basic logging sufficient | Full audit trail, SOX/HIPAA/PCI |
-| 12 | Do different parts of the system have different security boundaries? | Single auth boundary | Multi-tenant, data isolation |
-
-### Category 5: Existing Codebase
-
-| # | Question | Low Signal | High Signal |
-|---|----------|-----------|-------------|
-| 13 | Is this greenfield or brownfield? | Greenfield, starting fresh | Brownfield, migrating from legacy |
-| 14 | Are there existing architectural patterns the team follows? | No established patterns | Strong conventions in place |
-
-### Category 6: Integration Complexity
-
-| # | Question | Low Signal | High Signal |
-|---|----------|-----------|-------------|
-| 15 | How many external systems does this integrate with? | 0-2 simple APIs | 5+ systems with complex contracts |
-| 16 | Are there event-driven or async communication needs? | Synchronous request/response | Event sourcing, pub/sub, eventual consistency |
-
-## Decision Matrix
-
-Map questionnaire answers to architecture recommendations:
-
-| Profile | Recommended Architecture | Why |
-|---------|------------------------|-----|
-| Low domain complexity, small team, short lifetime | **Vertical Slice Architecture** | Minimal ceremony, fast feature delivery, easy to understand |
-| Low-medium domain complexity, any team size, API-focused | **Vertical Slice Architecture** | Feature cohesion, one file per operation, natural fit for minimal APIs |
-| Medium domain complexity, medium team, long lifetime | **Clean Architecture** | Enforced boundaries via project references, testable domain, clear dependency direction |
-| High domain complexity, specialized vocabulary, complex invariants | **DDD + Clean Architecture** | Aggregates protect invariants, value objects model domain concepts, domain events decouple side effects |
-| Multiple bounded contexts, team-per-domain, independent deployment potential | **Modular Monolith** | Module isolation, independent data stores, evolution path to microservices |
-| Brownfield with existing layered architecture | **Clean Architecture** | Familiar to teams coming from N-tier, preserves layer separation with better dependency direction |
-
-### When Signals Conflict
-
-If signals point to different architectures:
-
-1. **Default to simpler** — When in doubt, start with VSA and evolve
-2. **Domain complexity wins** — High domain complexity overrides team size and lifetime signals
-3. **Team familiarity matters** — A team experienced with CA will be more productive with CA than learning VSA, even if VSA is technically simpler
-4. **Compliance drives structure** — Regulatory requirements often force stricter boundaries (CA or DDD)
+High domain complexity or an AOT/cold-start requirement wins — take the full stack. When signals genuinely all point low, start with VSA and evolve (extract Domain + Application layers when handler logic outgrows the slice).
 
 ## Patterns
 
-### Vertical Slice Architecture (VSA)
+### The Four Layers
 
-Organize by feature, not by layer. Each operation is a self-contained slice.
+| Project suffix | Layer | May reference |
+|----------------|-------|---------------|
+| `.Domain` | Domain — aggregates, value objects, domain events, repository interfaces | (nothing) |
+| `.Application` | Application — commands/queries, handlers, abstractions | `.Domain` |
+| `.Infrastructure` | Infrastructure — ADO.NET, Service Bus, config | `.Application`, `.Domain` |
+| `.Api` | Composition root — `Program.cs`, endpoints, DI, middleware | all of the above |
 
-```
-src/MyApp.Api/
-  Features/
-    Orders/CreateOrder.cs    # Request + Handler + Response + Endpoint
-    Orders/GetOrder.cs
-  Common/
-    Behaviors/ValidationBehavior.cs
-    Persistence/AppDbContext.cs
-```
+Inside `Application`, organize by feature (`Products/Commands/`, `Products/Queries/`), not by technical type. Layers at the project level; features within.
 
-**Best for:** CRUD-heavy apps, APIs, MVPs, small-medium teams, short-medium lifetime.
-**Load skill:** `vertical-slice`
+### AOT Project Setup
 
-### Clean Architecture (CA)
+Every project is AOT-clean; the API is AOT-published.
 
-Concentric layers with dependency inversion. Domain at the center, infrastructure at the edge.
+```xml
+<!-- all projects -->
+<PropertyGroup>
+  <TargetFramework>net10.0</TargetFramework>
+  <LangVersion>preview</LangVersion>          <!-- C# 14 -->
+  <Nullable>enable</Nullable>
+  <IsTrimmable>true</IsTrimmable>
+  <IsAotCompatible>true</IsAotCompatible>
+</PropertyGroup>
 
-```
-src/
-  MyApp.Domain/              # Entities, interfaces, domain logic
-  MyApp.Application/         # Use cases, DTOs, validation
-  MyApp.Infrastructure/      # EF Core, external services
-  MyApp.Api/                 # Endpoints, middleware
-```
-
-**Best for:** Medium complexity, long-lived systems, teams familiar with layered patterns.
-**Load skill:** `clean-architecture`
-
-### DDD + Clean Architecture
-
-Clean Architecture with tactical DDD patterns: aggregates, value objects, domain events.
-
-```
-src/
-  MyApp.Domain/              # Aggregates, value objects, domain events, domain services
-  MyApp.Application/         # Use cases orchestrating aggregates
-  MyApp.Infrastructure/      # Persistence, external service adapters
-  MyApp.Api/                 # Thin endpoints
+<!-- API project only -->
+<PropertyGroup>
+  <PublishAot>true</PublishAot>
+  <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
+  <EnableAotAnalyzer>true</EnableAotAnalyzer>
+</PropertyGroup>
 ```
 
-**Best for:** Complex domains, specialized vocabulary, strict invariants, experienced teams.
-**Load skill:** `ddd` + `clean-architecture`
+`Program.cs` uses `WebApplication.CreateSlimBuilder(args)` (not `CreateBuilder`). `CreateSlimBuilder` wires no Kestrel HTTPS — keep the service HTTP-only behind TLS-terminating ingress and never advertise an `https://` URL in `launchSettings.json` (Aspire binds every URL it finds there and will crash on one).
 
-### Modular Monolith
+### CQRS via Source-Generated Mediator
 
-Independent modules in a single deployable unit, each with its own architecture internally.
+Use `Mediator` by martinothamar (`Mediator.Abstractions` + `Mediator.SourceGenerator`), not MediatR. The generator builds a static dispatch table at compile time — no reflection.
 
+```csharp
+// Application — four interfaces, sealed record messages
+public sealed record CreateProductCommand(string Name, string Sku, decimal Amount) : ICommand<Result<Guid>>;
+
+public sealed class CreateProductCommandHandler(IProductRepository repo, IUnitOfWork uow)
+    : ICommandHandler<CreateProductCommand, Result<Guid>>
+{
+    public async ValueTask<Result<Guid>> Handle(CreateProductCommand command, CancellationToken ct)
+    {
+        // validate → check rules → create aggregate → persist → write outbox → SaveChanges
+    }
+}
 ```
-src/
-  MyApp.Host/                # Wires modules together
-  Modules/
-    Orders/                  # Own features, own DbContext, own architecture
-    Catalog/                 # Can use VSA, CA, or DDD internally
-  MyApp.Shared/              # Integration event contracts only
+
+**Critical placement rule:** `Mediator.SourceGenerator` (an analyzer) goes in the **API project only**. The API references Application, so the generator sees every handler from that one compilation. Adding it to Application too generates a second `AddMediator()` and fails the build with CS0121.
+
+### Tactical DDD Building Blocks
+
+- **Aggregate root** — the consistency boundary; all state changes go through public methods. A `static Create()` factory enforces invariants and raises domain events; a separate `static Rehydrate()` reconstructs a known-valid row from the database (no events, no rules). The private parameterless constructor needs `#pragma warning disable CS8618` and `= null!` on reference-type properties. C# 14's `field` keyword keeps private setters readable.
+- **Value objects** — immutable, equality-by-value; a private constructor plus `static Create(...) → Result<T>` that owns validation (`Sku`, `Money`, `ProductName`).
+- **Strongly-typed IDs** — `readonly record struct ProductId(Guid Value)` with `New()`, `From(Guid)`, and an implicit cast to `Guid`. Prevents mixing IDs at compile time.
+- **Domain events** — a non-positional abstract `DomainEvent` base stamps `EventId`/`OccurredAt` in its constructor; derived events are simple positional records.
+
+Repository *interfaces* live in Domain (`IProductRepository`); implementations live in Infrastructure. Handlers orchestrate; aggregates decide.
+
+### Result Pattern
+
+```csharp
+public sealed record Error(string Code, string Message)
+{
+    public static Error NotFound(string resource, object id) => new($"{resource}.NotFound", $"{resource} '{id}' was not found.");
+    public static Error Validation(string field, string msg)  => new($"Validation.{field}", msg);
+    public static Error Conflict(string message)              => new("Conflict", message);
+}
+// Result<T> has implicit conversions from T (Success) and Error (Failure).
+return Error.Conflict("A product with this SKU already exists.");   // no exception thrown
 ```
 
-**Best for:** Multiple bounded contexts, team-per-domain, future microservices extraction.
-**Load template:** `modular-monolith`
+Endpoints map `Error.Code` to HTTP status: `*.NotFound` → 404, `Validation.*` → 400, `Conflict` → 409, everything else → 500 (via a single `IExceptionHandler` for the genuinely unexpected).
 
-## Evolution Paths
+### Data Access — ADO.NET + Stored Procedures
 
-Architecture is not a one-time decision. Systems evolve. Here are the common migration paths:
+EF Core's AOT support is incomplete and Dapper maps by reflection, so use `Microsoft.Data.SqlClient` directly. Every query and command calls a **stored procedure** (`CommandType.StoredProcedure`) named `{Entity}_{Verb}` — never runtime-built SQL text. `Product.Rehydrate(...)` maps rows by column index. A **scoped** `UnitOfWork` owns the `SqlConnection`/`SqlTransaction`; command repositories share it so the aggregate write and the outbox row commit atomically. Query handlers open a read-only connection via a `ConnectionFactory` and return DTOs — they never load aggregates.
 
-| From | To | Trigger | How |
-|------|----|---------|-----|
-| VSA | CA | Domain logic growing beyond handlers | Extract Domain + Application layers, keep features as use cases |
-| VSA | Modular Monolith | Multiple bounded contexts emerging | Group features into modules, add module boundaries |
-| CA | DDD + CA | Invariants becoming complex, primitive obsession | Introduce aggregates, value objects, domain events |
-| Monolith | Modular Monolith | Teams stepping on each other, shared database coupling | Split into modules with own DbContexts and schemas |
-| Modular Monolith | Microservices | Independent scaling needs, independent deployment | Extract modules into separate deployable services |
+### Transactional Outbox + CDC
+
+Command handlers write the integration-event payload to `dbo.OutboxMessages` in the same transaction as the domain change. A `BackgroundService` reads new rows via SQL Server Change Data Capture (checkpointed by LSN) and publishes to Service Bus behind a Polly resilience pipeline (timeout → circuit breaker → retry). At-least-once delivery; broker duplicate detection + idempotent consumers cover re-delivery.
+
+### Endpoint Registration Without Reflection
+
+AOT forbids `Assembly.GetTypes()` scanning, so there is no auto-discovery. Each endpoint group implements `IEndpointRegistrar` and is registered explicitly; `Program.cs` loops the registrations in deterministic order.
+
+```csharp
+builder.Services.AddSingleton<IEndpointRegistrar, ProductEndpoints>();
+// ...
+foreach (var registrar in app.Services.GetServices<IEndpointRegistrar>())
+    registrar.Register(app);
+```
+
+Handlers return `TypedResults` union types so the OpenAPI schema is generated correctly.
+
+### AOT-Safe Serialization
+
+`System.Text.Json` source generation only. Register a `JsonSerializerContext` per boundary: one in Application for integration-event payloads (accessed through a typed `IApplicationJsonSerializer`, never raw `JsonSerializer.Serialize<T>`), one in the API for HTTP types (`ConfigureHttpJsonOptions`). A single shared context would force Application to reference the API (circular).
+
+### Cross-Cutting
+
+OpenAPI + Scalar (per-version documents, no Swashbuckle) → `openapi`, `scalar`, `api-versioning`. Structured logging → `serilog` (configure sinks in code, not `ReadFrom.Configuration` which uses reflection; avoid `{@obj}` destructuring under AOT). Telemetry → `opentelemetry`. Auth → `authentication` (Entra ID JWT bearer, `.RequireAuthorization()` on every group). Resilience → `resilience`. Local orchestration → `aspire`. Container publish → `container-publish`.
 
 ## Anti-patterns
 
-### Picking Clean Architecture for a CRUD App
+### Reflection-Based Mediation Under AOT
 
-```
-// BAD — 4 projects, 6+ files per feature for simple CRUD
-src/MyApp.Domain/Entities/Product.cs
-src/MyApp.Application/Products/CreateProduct/CreateProductCommand.cs
-src/MyApp.Application/Products/CreateProduct/CreateProductHandler.cs
-src/MyApp.Application/Products/CreateProduct/CreateProductValidator.cs
-src/MyApp.Infrastructure/Persistence/ProductRepository.cs
-src/MyApp.Api/Endpoints/ProductEndpoints.cs
+```csharp
+// BAD — MediatR scans assemblies at runtime; IL2026/IL3050, fails when AOT-published
+builder.Services.AddMediatR(cfg => cfg.RegisterServicesFromAssembly(asm));
 
-// GOOD — VSA: 1 file for a simple CRUD feature
-src/MyApp.Api/Features/Products/CreateProduct.cs
+// GOOD — source-generated dispatch table, generator in the API project only
+builder.Services.AddMediator();
 ```
 
-### DDD Everywhere
+### EF Core / Dapper Where AOT Is Required
 
+```csharp
+// BAD — EF Core AOT support is incomplete; Dapper maps by reflection
+var order = await db.Orders.FirstOrDefaultAsync(o => o.Id == id, ct);
+
+// GOOD — ADO.NET calling a stored procedure, column-index mapping
+await using var cmd = new SqlCommand("dbo.Product_GetById", conn) { CommandType = CommandType.StoredProcedure };
 ```
-// BAD — value objects and aggregates for a settings table
-public class UserSettings : AggregateRoot  // overkill
+
+### Reflection Endpoint/Type Scanning
+
+```csharp
+// BAD — auto-discovery scans the assembly; breaks trimming/AOT
+app.MapEndpointsByScanningAssembly();
+
+// GOOD — explicit IEndpointRegistrar registrations, looped in Program.cs
+builder.Services.AddSingleton<IEndpointRegistrar, ProductEndpoints>();
+```
+
+### Exceptions for Expected Failures
+
+```csharp
+// BAD — control flow by exception; expensive, implicit, noisy in logs
+if (existing is not null) throw new ConflictException("SKU exists");
+
+// GOOD — Result value; mapped to 409 at the endpoint
+if (existing is not null) return Error.Conflict("SKU exists");
+```
+
+### A Singleton Consuming a Scoped Service
+
+```csharp
+// BAD — BackgroundService (Singleton) taking a Scoped dependency; host throws at startup
+public sealed class OutboxProcessor(ConnectionFactory factory) : BackgroundService { }
+
+// GOOD — inject IServiceScopeFactory, create a scope per unit of work
+public sealed class OutboxProcessor(IServiceScopeFactory scopes) : BackgroundService
 {
-    public ThemeName Theme { get; private set; }  // value object for "dark"/"light"?
-    public void ChangeTheme(ThemeName theme) { /* domain event? really? */ }
-}
-
-// GOOD — simple entity for simple data
-public class UserSettings
-{
-    public Guid UserId { get; init; }
-    public string Theme { get; set; } = "light";
+    private async Task PollAsync(CancellationToken ct)
+    {
+        using var scope = scopes.CreateScope();
+        var factory = scope.ServiceProvider.GetRequiredService<ConnectionFactory>();
+    }
 }
 ```
 
-### Premature Microservices
+### Dual-Writing State and Events
 
-```
-// BAD — splitting into 5 microservices on day one with 2 developers
-OrderService (own repo, own DB, own CI/CD)
-CatalogService (own repo, own DB, own CI/CD)
-IdentityService (own repo, own DB, own CI/CD)
-NotificationService (own repo, own DB, own CI/CD)
-GatewayService (own repo, own CI/CD)
+```csharp
+// BAD — DB write and broker send in the same path; one can fail after the other
+await repository.AddAsync(order, ct);
+await serviceBusSender.SendAsync(evt, ct);   // lost event if this throws after commit
 
-// GOOD — start as a modular monolith, extract when you have evidence
-src/
-  Modules/Orders/
-  Modules/Catalog/
-  Modules/Identity/
-  Modules/Notifications/
-```
-
-### Skipping the Questionnaire
-
-```
-// BAD — "I always use Clean Architecture"
-User: "Set up a new project for a todo app"
-Agent: *immediately scaffolds 4-project CA solution*
-
-// GOOD — ask first, then recommend
-User: "Set up a new project for a todo app"
-Agent: "Let me ask a few questions about your project to recommend the best architecture..."
-Agent: *runs questionnaire, recommends VSA for low-complexity app*
+// GOOD — write the event to the outbox in the same transaction; publish asynchronously
+await outboxRepository.AddAsync(ToOutboxMessage(evt), ct);
+await unitOfWork.SaveChangesAsync(ct);
 ```
 
 ## Decision Guide
 
 | Scenario | Recommendation |
 |----------|---------------|
-| New project, unknown requirements | Run the questionnaire |
-| Simple CRUD API, 1-3 developers | VSA |
-| Medium complexity, long-lived, experienced team | Clean Architecture |
-| Complex domain, specialized vocabulary | DDD + Clean Architecture |
-| Multiple bounded contexts, multiple teams | Modular Monolith |
-| Existing N-tier codebase, needs modernization | Clean Architecture (familiar migration) |
-| MVP / startup, speed is priority | VSA |
-| Regulatory / compliance-heavy | Clean Architecture or DDD (enforced boundaries) |
-| Will need independent scaling later | Modular Monolith (extraction-ready) |
+| New long-lived .NET 10 service | Full reference stack (AOT Clean + DDD + CQRS + outbox) |
+| Cold-start / scale-to-zero / cost-sensitive | Reference stack — `PublishAot=true`, `CreateSlimBuilder` |
+| Mediation | Source-generated `Mediator`; analyzer in API project only |
+| Persistence | ADO.NET + stored procedures; scoped `UnitOfWork`; repo interfaces in Domain |
+| Expected failure (not found/validation/conflict) | `Result<T>` + `Error` factory, mapped to HTTP status |
+| Publishing integration events | Transactional outbox + CDC processor + resilience pipeline |
+| Endpoint wiring | Explicit `IEndpointRegistrar` registrations (no scanning) |
+| Serialization | Source-generated `JsonSerializerContext` per boundary |
+| Background work needing scoped services | Inject `IServiceScopeFactory`, scope per iteration |
+| Thin CRUD / short-lived MVP, no AOT need | Vertical Slice + EF Core (`vertical-slice`) — deliberate exception |
+
+## Related
+
+- `clean-architecture` — layer boundaries and dependency rules in depth
+- `ddd` — aggregates, value objects, domain events
+- `messaging` — source-generated Mediator, pipeline behaviours, outbox
+- `error-handling` — Result pattern, ProblemDetails, exception boundary
+- `vertical-slice` — the simpler fallback when the full stack is overkill
+- `container-publish` / `aspire` — AOT Docker build and local orchestration

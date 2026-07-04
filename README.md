@@ -5,7 +5,7 @@
     <br />
     45 skills &bull; 10 specialist agents &bull; 14 slash commands &bull; 10 rules &bull; 5 project templates &bull; 15 MCP tools &bull; automation hooks
     <br />
-    Built for .NET 10 / C# 14. Architecture-aware. Token-efficient.
+    Built for .NET 10 / C# 14. One opinionated reference stack. Token-efficient.
   </p>
 </p>
 
@@ -26,7 +26,7 @@
 
 ## The Problem
 
-Claude Code is powerful, but out of the box it doesn't know **your** .NET conventions. It generates `DateTime.Now` instead of `TimeProvider`. It wraps EF Core in repository abstractions. It picks an architecture without asking about your domain. It reads entire source files when a Roslyn query would cost 10x fewer tokens.
+Claude Code is powerful, but out of the box it doesn't know **your** .NET conventions. It generates `DateTime.Now` instead of `TimeProvider`. It reaches for reflection-based libraries (MediatR, EF Core, assembly scanning) that quietly break under Native AOT. It invents a fresh architecture on every project instead of following one proven stack. It reads entire source files when a Roslyn query would cost 10x fewer tokens.
 
 **dotnet-claude-kit fixes all of that.**
 
@@ -34,11 +34,11 @@ Claude Code is powerful, but out of the box it doesn't know **your** .NET conven
 
 A curated knowledge and action layer that sits between Claude Code and your .NET project. Drop a single `CLAUDE.md` into your repo and Claude instantly knows:
 
-- Which architecture fits your project (VSA, Clean Architecture, DDD, Modular Monolith)
+- The kit's reference architecture — Native-AOT Clean Architecture + tactical DDD + CQRS (source-generated Mediator) + Result pattern + ADO.NET/stored procedures + transactional outbox — and when to drop to the simpler VSA + EF Core fallback
 - How to write modern C# 14 with primary constructors, collection expressions, and records
-- How to build minimal APIs with `IEndpointGroup` auto-discovery, `TypedResults`, and proper OpenAPI metadata
-- How to use EF Core without repository wrappers, with compiled queries and interceptors
-- How to test with `WebApplicationFactory` + `Testcontainers` instead of in-memory fakes
+- How to build minimal APIs with explicit `IEndpointRegistrar` wiring, `TypedResults`, and proper OpenAPI metadata (AOT-safe, no assembly scanning)
+- How to do data access with ADO.NET + stored procedures behind repository interfaces in Domain and a scoped `UnitOfWork` (EF Core is the fallback path)
+- How to test with `WebApplicationFactory` over handwritten in-memory fakes (Testcontainers only when a real database engine is genuinely needed)
 - How to navigate your codebase via Roslyn semantic analysis instead of expensive file reads
 - **How to scaffold complete features, run health checks, review PRs, and enforce conventions**
 
@@ -50,7 +50,7 @@ v0.4.0 adds an **action layer** on top of the knowledge layer — Claude doesn't
 
 | Capability | What It Does |
 |-----------|-------------|
-| **Scaffolding** | One command → complete feature with Result pattern, validation (FluentValidation + filter wiring), OpenAPI metadata, pagination, CancellationToken, and tests. 9-point checklist enforced. All 4 architectures. |
+| **Scaffolding** | One command → complete feature with Result pattern, validation, OpenAPI metadata, pagination, CancellationToken, and tests. 9-point checklist enforced. Reference stack by default; VSA + EF Core fallback supported. |
 | **Interactive Setup** | Guided project initialization: architecture questionnaire → tech stack selection → customized CLAUDE.md generation. |
 | **Health Check** | Automated codebase analysis using MCP tools: anti-pattern scan, diagnostics, dead code detection, test coverage → graded report card. |
 | **PR Review** | Multi-dimensional code review: anti-patterns, diagnostics, API surface changes, blast radius, architecture compliance, test coverage. |
@@ -62,11 +62,11 @@ v0.4.0 adds an **action layer** on top of the knowledge layer — Claude doesn't
 
 | Metric | Without Kit | With Kit | Impact |
 |--------|-------------|----------|--------|
-| **Architecture decisions** | Claude picks randomly | Asks questions, recommends with rationale | Correct architecture from day one |
+| **Architecture decisions** | Claude picks randomly | One proven reference stack, with a documented fallback | Correct architecture from day one |
 | **Code quality** | Generic C#, legacy patterns | Modern C# 14 with idiomatic .NET 10 | Zero "fix this pattern" revision cycles |
 | **Codebase navigation** | Reads entire files (500-2000+ tokens each) | Roslyn MCP queries (30-150 tokens each) | **~10x token savings** on exploration |
-| **Anti-patterns generated** | `DateTime.Now`, repository-over-EF, `new HttpClient()` | `TimeProvider`, direct DbContext, `IHttpClientFactory` | Production-ready on first generation |
-| **Testing approach** | In-memory fakes, mocked everything | `WebApplicationFactory` + `Testcontainers` | Tests that catch real bugs |
+| **Anti-patterns generated** | `DateTime.Now`, MediatR/EF on the AOT path, `new HttpClient()` | `TimeProvider`, source-gen Mediator + ADO.NET, `IHttpClientFactory` | AOT-clean and production-ready on first generation |
+| **Testing approach** | EF in-memory provider, mocked everything | `WebApplicationFactory` over handwritten in-memory fakes | Tests that catch real bugs |
 | **Production resilience** | No retry, no circuit breakers | Polly v8 pipelines with telemetry | Handles transient failures automatically |
 
 **The result**: Less time reviewing and correcting Claude's output. More time shipping features.
@@ -178,42 +178,43 @@ public class OrderService
 ### After dotnet-claude-kit
 
 ```csharp
-// Claude generates this
-public static class CreateOrder
-{
-    public record Command(string CustomerId, List<OrderItemDto> Items) : IRequest<Result<Response>>;
-    public record Response(Guid Id, decimal Total, DateTimeOffset CreatedAt);
+// Claude generates this — source-generated Mediator (no reflection), Result pattern,
+// repository + scoped UnitOfWork over ADO.NET, outbox in the same transaction
+public sealed record CreateOrderCommand(string CustomerId, List<OrderItemDto> Items)
+    : ICommand<Result<Guid>>;
 
-    internal sealed class Handler(AppDbContext db, TimeProvider clock)
-        : IRequestHandler<Command, Result<Response>>
+public sealed class CreateOrderCommandHandler(
+    IOrderRepository orders, IOutboxRepository outbox, IUnitOfWork uow, TimeProvider clock)
+    : ICommandHandler<CreateOrderCommand, Result<Guid>>
+{
+    public async ValueTask<Result<Guid>> Handle(CreateOrderCommand command, CancellationToken ct)
     {
-        public async Task<Result<Response>> Handle(Command request, CancellationToken ct)
-        {
-            var order = Order.Create(request.CustomerId, request.Items, clock.GetUtcNow());
-            db.Orders.Add(order);
-            await db.SaveChangesAsync(ct);
-            return Result.Success(new Response(order.Id, order.Total, order.CreatedAt));
-        }
+        var order = Order.Create(command.CustomerId, command.Items, clock.GetUtcNow());
+        await orders.AddAsync(order, ct);
+        await outbox.AddAsync(order.ToOutboxMessage(), ct);   // never dual-write
+        await uow.SaveChangesAsync(ct);                       // one SQL transaction
+        return order.Id.Value;
     }
 }
 ```
 
 ```csharp
-// Each endpoint group auto-discovered — Program.cs never changes
-public sealed class OrderEndpoints : IEndpointGroup
+// Endpoints wired explicitly — AOT-safe, no assembly scanning
+public sealed class OrderEndpoints : IEndpointRegistrar
 {
-    public void Map(IEndpointRouteBuilder app)
+    public void Register(IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/orders").WithTags("Orders");
+        var group = app.MapGroup("/api/v1/orders").WithTags("Orders").RequireAuthorization();
         group.MapPost("/", CreateOrderHandler)
-            .WithName("CreateOrder").Produces<CreateOrder.Response>(201)
-            .ProducesValidationProblem()
-            .AddEndpointFilter<ValidationFilter<CreateOrder.Command>>();
+            .WithName("CreateOrder")
+            .Produces<Guid>(201)
+            .ProducesValidationProblem();
     }
 }
+// builder.Services.AddSingleton<IEndpointRegistrar, OrderEndpoints>();
 ```
 
-**Result pattern. FluentValidation with endpoint filters. IEndpointGroup auto-discovery. TypedResults with OpenAPI metadata. CancellationToken everywhere. Sealed handlers. TimeProvider injection. DbContext directly.** Every pattern comes from the skills in this kit.
+**Native AOT. Source-generated Mediator. Result pattern. ADO.NET + stored procedures behind repository interfaces. Transactional outbox. Explicit `IEndpointRegistrar` wiring. TypedResults with OpenAPI metadata. CancellationToken everywhere. Sealed handlers. TimeProvider injection.** Every pattern comes from the skills in this kit.
 
 ---
 
@@ -227,8 +228,8 @@ Shortcut workflows that orchestrate skills and agents. Type the command and Clau
 | `/spec` | Relentless questioning until human + AI agree on a persisted spec (`docs/specs/`) | feeds /plan and /tdd |
 | `/plan` | Architecture-aware planning — consumes approved specs | architecture-advisor skill, dotnet-architect agent |
 | `/verify` | 7-phase verification: build → analyzers → antipatterns → tests → security → format → diff | — |
-| `/tdd` | Red-green-refactor with xUnit + Testcontainers | testing skill, test-engineer agent |
-| `/scaffold` | Architecture-aware feature scaffolding (all 4 architectures, per-architecture templates included) | dotnet-architect agent |
+| `/tdd` | Red-green-refactor with xUnit + WebApplicationFactory over in-memory fakes | testing skill, test-engineer agent |
+| `/scaffold` | Feature scaffolding on the reference stack (VSA + EF Core fallback templates included) | dotnet-architect agent |
 | `/code-review` | MCP-powered, blast-radius-prioritized code review | code-reviewer agent |
 | `/build-fix` | Bounded build-fix and test-fix loops with progress detection | build-error-resolver agent |
 | `/checkpoint` | Mid-session save: commit + brief handoff note | — |
@@ -247,9 +248,9 @@ Always-loaded conventions that apply to every interaction. Zero configuration �
 | Rule | Enforces |
 |------|----------|
 | [coding-style](.claude/rules/coding-style.md) | C# 14 conventions, file-scoped namespaces, primary constructors, sealed, records |
-| [architecture](.claude/rules/architecture.md) | Ask before recommending, no repo over EF, feature folders, dependency direction |
+| [architecture](.claude/rules/architecture.md) | AOT-first Clean layers, ADO.NET/stored procedures, repository interfaces in Domain, explicit `IEndpointRegistrar`, dependency direction |
 | [security](.claude/rules/security.md) | No hardcoded secrets, parameterized queries, explicit auth, HTTPS |
-| [testing](.claude/rules/testing.md) | Integration-first, WebApplicationFactory + Testcontainers, AAA pattern |
+| [testing](.claude/rules/testing.md) | Integration-first, WebApplicationFactory over handwritten in-memory fakes, AAA pattern |
 | [performance](.claude/rules/performance.md) | CancellationToken propagation, TimeProvider, IHttpClientFactory, HybridCache |
 | [error-handling](.claude/rules/error-handling.md) | Result pattern, ProblemDetails, no broad catch, boundary validation |
 | [git-workflow](.claude/rules/git-workflow.md) | Conventional commits, atomic commits, never force-push main |
@@ -263,13 +264,13 @@ Code-heavy reference files that teach Claude .NET best practices. Each skill is 
 
 | Category | Skills | What Claude Learns |
 |----------|--------|--------------------|
-| **Architecture** | [architecture-advisor](skills/architecture-advisor/SKILL.md), [vertical-slice](skills/vertical-slice/SKILL.md), [clean-architecture](skills/clean-architecture/SKILL.md), [ddd](skills/ddd/SKILL.md), [project-structure](skills/project-structure/SKILL.md) | Ask before recommending. VSA for CRUD, CA for medium complexity, DDD for rich domains, Modular Monolith for bounded contexts. |
+| **Architecture** | [architecture-advisor](skills/architecture-advisor/SKILL.md), [clean-architecture](skills/clean-architecture/SKILL.md), [ddd](skills/ddd/SKILL.md), [project-structure](skills/project-structure/SKILL.md), [vertical-slice](skills/vertical-slice/SKILL.md) | The reference stack: Native-AOT Clean Architecture (four layers) + tactical DDD + CQRS. VSA is the documented simpler fallback for thin-domain / non-AOT apps. |
 | **Core Language** | [modern-csharp](skills/modern-csharp/SKILL.md) | Primary constructors, collection expressions, `field` keyword, records, pattern matching, spans |
 | **Web / API** | [minimal-api](skills/minimal-api/SKILL.md), [api-versioning](skills/api-versioning/SKILL.md), [authentication](skills/authentication/SKILL.md), [openapi](skills/openapi/SKILL.md), [scalar](skills/scalar/SKILL.md), [httpclient-factory](skills/httpclient-factory/SKILL.md) | `MapGroup`, `TypedResults`, endpoint filters, JWT/OIDC, Asp.Versioning, built-in OpenAPI, typed HTTP clients |
-| **Data** | [ef-core](skills/ef-core/SKILL.md) | No repository wrappers. Compiled queries, interceptors, `ExecuteUpdateAsync`, value converters |
+| **Data** | [ef-core](skills/ef-core/SKILL.md) | The EF Core fallback path (reference stack uses ADO.NET + stored procedures): compiled queries, interceptors, `ExecuteUpdateAsync`, value converters |
 | **Resilience** | [error-handling](skills/error-handling/SKILL.md), [resilience](skills/resilience/SKILL.md), [caching](skills/caching/SKILL.md), [messaging](skills/messaging/SKILL.md) | Result pattern, Polly v8 pipelines, `HybridCache`, Wolverine/MassTransit, outbox, sagas |
 | **Observability** | [logging](skills/logging/SKILL.md), [serilog](skills/serilog/SKILL.md), [opentelemetry](skills/opentelemetry/SKILL.md) | Health checks and correlation IDs, Serilog structured logging, OpenTelemetry traces and metrics |
-| **Testing** | [testing](skills/testing/SKILL.md) | xUnit v3, `WebApplicationFactory`, `Testcontainers`, Verify snapshots |
+| **Testing** | [testing](skills/testing/SKILL.md) | xUnit v3, `WebApplicationFactory` over handwritten in-memory fakes, Verify snapshots (Testcontainers as a fallback) |
 | **DevOps** | [docker](skills/docker/SKILL.md), [container-publish](skills/container-publish/SKILL.md), [ci-cd](skills/ci-cd/SKILL.md), [aspire](skills/aspire/SKILL.md) | Multi-stage builds, Dockerfile-less SDK publishing, GitHub Actions, .NET Aspire orchestration |
 | **Cross-cutting** | [dependency-injection](skills/dependency-injection/SKILL.md), [configuration](skills/configuration/SKILL.md) | Keyed services, Options pattern, secrets management |
 | **Project Setup** | [project-setup](skills/project-setup/SKILL.md), [convention-learner](skills/convention-learner/SKILL.md) | Solution scaffolding, convention detection and enforcement |
@@ -284,7 +285,7 @@ Specialist agents that Claude routes queries to automatically. Each agent loads 
 | [dotnet-architect](agents/dotnet-architect.md) | "set up project", "architecture", "scaffold feature", "init project" | Runs the architecture questionnaire, scaffolds features, initializes projects |
 | [api-designer](agents/api-designer.md) | "create endpoint", "OpenAPI", "versioning" | Designs minimal API endpoints with proper metadata, versioning, and auth |
 | [ef-core-specialist](agents/ef-core-specialist.md) | "database", "migration", "query", "DbContext" | Optimizes queries, configures entities, manages migrations safely |
-| [test-engineer](agents/test-engineer.md) | "write tests", "test strategy", "coverage" | Integration-first testing with real databases via Testcontainers |
+| [test-engineer](agents/test-engineer.md) | "write tests", "test strategy", "coverage" | Integration-first testing: `WebApplicationFactory` over handwritten in-memory fakes (Testcontainers fallback) |
 | [security-auditor](agents/security-auditor.md) | "security", "authentication", "JWT" | OWASP top 10, auth configuration, secrets management |
 | [performance-analyst](agents/performance-analyst.md) | "performance", "benchmark", "caching" | Identifies hot paths, configures HybridCache, async optimization |
 | [devops-engineer](agents/devops-engineer.md) | "Docker", "CI/CD", "Aspire", "deploy" | Multi-stage Dockerfiles, GitHub Actions pipelines, Aspire orchestration |
@@ -298,7 +299,7 @@ Drop-in `CLAUDE.md` files that configure Claude for specific project types. Copy
 
 | Template | For | Includes |
 |----------|-----|----------|
-| [web-api](templates/web-api/) | REST APIs, microservices | Architecture options (VSA/CA/DDD), minimal APIs, EF Core, testing |
+| [web-api](templates/web-api/) | REST APIs, microservices | Reference stack (AOT Clean + DDD + CQRS + ADO.NET), minimal APIs, in-memory-fake testing; VSA + EF Core fallback |
 | [modular-monolith](templates/modular-monolith/) | Multi-module systems | Module boundaries, per-module DbContext, Wolverine/MassTransit integration events |
 | [blazor-app](templates/blazor-app/) | Blazor Server / WASM / Auto | Component organization, render mode strategy, bUnit testing |
 | [worker-service](templates/worker-service/) | Background processing | BackgroundService patterns, Wolverine/MassTransit consumers, proper cancellation |
@@ -362,12 +363,12 @@ Every default is documented with an ADR explaining **why**:
 
 | Decision | Default | Why |
 |----------|---------|-----|
-| Architecture | Advisor-driven | Asks questions first, then recommends VSA, CA, DDD, or Modular Monolith ([ADR-005](knowledge/decisions/005-multi-architecture.md)) |
+| Architecture | Native-AOT Clean + DDD + CQRS | One proven reference stack; VSA + EF Core is the documented simpler fallback ([ADR-005](knowledge/decisions/005-multi-architecture.md)) |
 | Error handling | Result pattern | Exceptions are for exceptional cases ([ADR-002](knowledge/decisions/002-result-over-exceptions.md)) |
-| ORM | EF Core | Best developer experience for most scenarios ([ADR-003](knowledge/decisions/003-ef-core-default-orm.md)) |
+| Data access | ADO.NET + stored procedures | AOT-safe, zero reflection; EF Core is the fallback path ([ADR-003](knowledge/decisions/003-ef-core-default-orm.md)) |
 | Caching | HybridCache | Built-in stampede protection, L1+L2 ([ADR-004](knowledge/decisions/004-hybrid-cache-default.md)) |
-| APIs | Minimal APIs | Lighter, composable, architecture-agnostic |
-| Testing | Integration-first | `WebApplicationFactory` + `Testcontainers` over in-memory fakes |
+| APIs | Minimal APIs | Lighter, composable, AOT-friendly with explicit `IEndpointRegistrar` wiring |
+| Testing | Integration-first | `WebApplicationFactory` over handwritten in-memory fakes (Testcontainers fallback) |
 | Time | `TimeProvider` | Testable, injectable, no more `DateTime.Now` |
 | HTTP clients | `IHttpClientFactory` | No more `new HttpClient()` socket exhaustion |
 

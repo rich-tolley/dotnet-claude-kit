@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.0] — 2026-07-03
+
+### Changed
+- **Full pivot to a single reference architecture** — The kit no longer presents four co-equal architectures. It now standardizes on one opinionated, production-proven reference stack for new long-lived .NET 10 services: **Native AOT** (`PublishAot=true`, `CreateSlimBuilder`, zero runtime reflection) + **Clean Architecture** (four layer projects: `.Domain ← .Application ← .Infrastructure ← .Api`, feature folders inside Application) + **tactical DDD** (aggregates, value objects, strongly-typed IDs, domain events) + **CQRS via source-generated `Mediator`** (martinothamar, analyzer in the API project only — never MediatR) + **Result pattern** (`Result<T>`/`Error` mapped to HTTP status) + **ADO.NET + stored procedures** (`Microsoft.Data.SqlClient`, `{Entity}_{Verb}` procs, repository interfaces in Domain, scoped `UnitOfWork` — EF Core and Dapper rejected on the AOT path) + **transactional outbox + CDC** (never dual-write) + **source-generated JSON** + **explicit `IEndpointRegistrar`** endpoint wiring (no `IEndpointGroup`, no `app.MapEndpoints()`, no assembly scanning)
+- **`architecture-advisor` skill refocused** — Now prescribes the reference stack as the recommended default and explains when to deviate, rather than running a neutral multi-architecture questionnaire
+- **`.claude/rules/architecture.md` and `testing.md` rewritten** — Architecture rule enforces AOT-first Clean layers, ADO.NET/stored procedures, repository interfaces in Domain, and explicit `IEndpointRegistrar` wiring. Testing rule leads with **handwritten in-memory fakes + `WebApplicationFactory`** (real HTTP pipeline over fakes, runs in milliseconds); Testcontainers is no longer the headline approach, and swapped-fake blind spots (hosted services, health checks, DI graph) get a dedicated "test those directly" rule
+- **EF Core and Vertical Slice reframed as the simpler fallback** — VSA + EF Core `DbContext`-direct is retained and documented as the deliberate simpler path for short-lived MVPs, thin CRUD domains, and non-AOT apps — never as a co-equal default. The `ef-core` and `vertical-slice` skills stay, reframed with a fallback note
+- **Templates, skills, knowledge docs, ADRs, and config mirrors realigned** to the reference stack — `.cursor/rules/dotnet-rules.md` and `.codex/AGENTS.md` regenerated; root `AGENTS.md` routing reordered so clean-architecture + ddd are primary and vertical-slice/ef-core are fallback, with ADO.NET/stored-proc data-access routing added; root `CLAUDE.md` Philosophy updated to the single reference stack
+- Plugin version bumped to 0.11.0
+
 ## [0.10.0] — 2026-06-12
 
 ### Added

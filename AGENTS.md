@@ -8,8 +8,8 @@
 |-------|------|---------------|
 | dotnet-architect | `agents/dotnet-architect.md` | Architecture, project structure, module boundaries |
 | api-designer | `agents/api-designer.md` | Minimal APIs, OpenAPI, versioning, rate limiting |
-| ef-core-specialist | `agents/ef-core-specialist.md` | Database, queries, migrations, EF Core patterns |
-| test-engineer | `agents/test-engineer.md` | Test strategy, xUnit, WebApplicationFactory, Testcontainers |
+| ef-core-specialist | `agents/ef-core-specialist.md` | Data access — ADO.NET + stored procedures + repositories (reference stack); EF Core queries/migrations for the simpler fallback path |
+| test-engineer | `agents/test-engineer.md` | Test strategy, xUnit, WebApplicationFactory over in-memory fakes (Testcontainers fallback) |
 | security-auditor | `agents/security-auditor.md` | Authentication, authorization, OWASP, secrets |
 | performance-analyst | `agents/performance-analyst.md` | Benchmarks, memory, async patterns, caching |
 | devops-engineer | `agents/devops-engineer.md` | Docker, CI/CD, Aspire, deployment |
@@ -27,9 +27,10 @@ Match user intent to agent. When multiple agents could handle a query, the first
 | "add module", "split into modules", "bounded context" | dotnet-architect | — |
 | "create endpoint", "API route", "OpenAPI", "swagger" | api-designer | — |
 | "versioning", "rate limiting", "CORS" | api-designer | — |
-| "database", "migration", "query", "DbContext", "EF" | ef-core-specialist | — |
+| "data access", "stored procedure", "ADO.NET", "SqlClient", "repository", "UnitOfWork" | ef-core-specialist | — |
+| "database", "migration", "query", "DbContext", "EF" (fallback path) | ef-core-specialist | — |
 | "write tests", "test strategy", "coverage" | test-engineer | — |
-| "WebApplicationFactory", "Testcontainers", "xUnit" | test-engineer | — |
+| "WebApplicationFactory", "in-memory fake", "xUnit", "Testcontainers" | test-engineer | — |
 | "security", "authentication", "JWT", "OIDC", "authorize" | security-auditor | — |
 | "performance", "benchmark", "memory", "profiling" | performance-analyst | — |
 | "caching", "HybridCache", "output cache" | performance-analyst | — |
@@ -60,7 +61,7 @@ Agents load skills in dependency order. Core skills load first.
 
 | Agent | Skills |
 |-------|--------|
-| dotnet-architect | modern-csharp, architecture-advisor, project-structure, scaffold, project-setup + conditional: vertical-slice, clean-architecture, ddd |
+| dotnet-architect | modern-csharp, architecture-advisor, project-structure, scaffold, project-setup + primary: clean-architecture, ddd + fallback: vertical-slice |
 | api-designer | modern-csharp, minimal-api, api-versioning, authentication, error-handling |
 | ef-core-specialist | modern-csharp, ef-core, configuration, migrate |
 | test-engineer | modern-csharp, testing |

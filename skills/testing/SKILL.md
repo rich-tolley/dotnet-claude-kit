@@ -2,162 +2,230 @@
 name: testing
 description: >
   Testing strategy for .NET 10 applications. Covers xUnit v3, WebApplicationFactory
-  for integration tests, Testcontainers for real database testing, Verify for
-  snapshot testing, and the AAA pattern.
+  over handwritten in-memory fakes (the default), testing BackgroundService /
+  IHealthCheck / the DI graph directly, Verify snapshot testing, and the AAA pattern.
   Load this skill when writing tests, setting up test infrastructure, reviewing
   test coverage, or when the user mentions "test", "xUnit", "WebApplicationFactory",
-  "Testcontainers", "integration test", "unit test", "bUnit", "snapshot test",
-  "Verify", "test coverage", "AAA pattern", "WireMock", or "FakeTimeProvider".
+  "integration test", "unit test", "in-memory fake", "fake repository", "bUnit",
+  "snapshot test", "Verify", "test coverage", "AAA pattern", "WireMock", or
+  "FakeTimeProvider".
 ---
 
 # Testing (.NET 10)
 
 ## Core Principles
 
-1. **Integration tests are the highest-value tests** — A single `WebApplicationFactory` test covers routing, binding, validation, business logic, and persistence in one shot. Start here before writing unit tests.
-2. **Real databases in tests** — Use Testcontainers to spin up real PostgreSQL/SQL Server instances. In-memory providers hide real bugs (transactions, constraints, SQL generation).
-3. **AAA pattern is mandatory** — Every test has three clearly separated sections: Arrange, Act, Assert. No mixing.
-4. **Test behavior, not implementation** — Tests should survive refactoring. Test what the system does, not how it does it.
+1. **Integration tests over handwritten fakes are the highest-value tests** — A single `WebApplicationFactory` test drives the real HTTP pipeline (routing, binding, validation, endpoints, handlers, DI) against handwritten in-memory fakes. This is the reference-stack default: AOT-published services use ADO.NET/stored procedures, so there is no EF provider to swap and no real DB is spun up per test.
+2. **Fakes must enforce real behavior** — An `InMemoryProductRepository` enforces the same invariants as production (SKU uniqueness, not-found semantics). A `FakeUnitOfWork` exposes `SaveCallCount`. A fake that always succeeds hides bugs; a fake that mirrors the contract catches them.
+3. **A fake-swapping factory does not test the real DI graph** — Removing `IHostedService`/`IHealthCheck` and injecting fakes means the real `BackgroundService`, health checks, and DI wiring are never exercised. Test those **directly** (see the DI-graph section). This is the lesson most test suites miss.
+4. **AAA pattern is mandatory** — Every test has three clearly separated sections: Arrange, Act, Assert. No mixing.
+5. **Test behavior, not implementation** — Assert on observable outcomes (HTTP status, fake state, published events), not on which internal methods were called. Tests should survive refactoring.
 
 ## Patterns
 
 ### xUnit v3 Basics
 
 ```csharp
-public class OrderServiceTests
+public class CreateProductHandlerTests
 {
     [Fact]
-    public async Task CreateOrder_WithValidItems_ReturnsSuccessResult()
+    public async Task Handle_WithValidCommand_ReturnsProductId()
     {
         // Arrange
-        var db = CreateInMemoryDb();
+        var repo = new InMemoryProductRepository();
+        var uow = new FakeUnitOfWork();
         var clock = new FakeTimeProvider(new DateTimeOffset(2025, 1, 15, 0, 0, 0, TimeSpan.Zero));
-        var service = new OrderService(db, clock);
-        var request = new CreateOrderRequest("customer-1", [new("product-1", 2)]);
+        var handler = new CreateProductCommandHandler(repo, uow, clock);
+        var command = new CreateProductCommand("Widget", "SKU-1", 9.99m);
 
         // Act
-        var result = await service.CreateAsync(request);
+        var result = await handler.Handle(command, CancellationToken.None);
 
         // Assert
         Assert.True(result.IsSuccess);
-        Assert.NotEqual(Guid.Empty, result.Value.Id);
-        Assert.Equal(clock.GetUtcNow(), result.Value.CreatedAt);
+        Assert.NotEqual(Guid.Empty, result.Value);
+        Assert.Equal(1, uow.SaveCallCount);
     }
 
     [Theory]
     [InlineData("")]
     [InlineData(null)]
-    public async Task CreateOrder_WithInvalidCustomerId_ReturnsFailure(string? customerId)
+    public async Task Handle_WithInvalidSku_ReturnsValidationError(string? sku)
     {
         // Arrange
-        var service = CreateService();
+        var handler = new CreateProductCommandHandler(new InMemoryProductRepository(), new FakeUnitOfWork(), TimeProvider.System);
 
         // Act
-        var result = await service.CreateAsync(new CreateOrderRequest(customerId!, []));
+        var result = await handler.Handle(new CreateProductCommand("Widget", sku!, 9.99m), CancellationToken.None);
 
         // Assert
         Assert.False(result.IsSuccess);
+        Assert.StartsWith("Validation.", result.Error.Code);
     }
 }
 ```
 
-### Integration Tests with WebApplicationFactory
+### Integration Tests with WebApplicationFactory + In-Memory Fakes
 
-The highest-value test pattern. Tests the full HTTP pipeline.
+The highest-value pattern. Drive the full HTTP pipeline, swapping only the data-access boundary (repository interfaces + `IUnitOfWork`) for fakes. Everything else — endpoints, Mediator dispatch, JSON, validation — is the real production wiring.
 
 ```csharp
-// Fixtures/ApiFixture.cs
-public class ApiFixture : WebApplicationFactory<Program>, IAsyncLifetime
+// Fixtures/ApiFactory.cs
+public sealed class ApiFactory : WebApplicationFactory<Program>
 {
-    private readonly PostgreSqlContainer _postgres = new PostgreSqlBuilder()
-        .WithImage("postgres:17")
-        .Build();
-
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
         builder.ConfigureServices(services =>
         {
-            // Replace the real DB with Testcontainers
-            services.RemoveAll<DbContextOptions<AppDbContext>>();
-            services.AddDbContext<AppDbContext>(options =>
-                options.UseNpgsql(_postgres.GetConnectionString()));
+            // Swap the data-access boundary for fakes that enforce real behavior.
+            services.RemoveAll<IProductRepository>();
+            services.RemoveAll<IUnitOfWork>();
+            services.AddSingleton<InMemoryProductRepository>();
+            services.AddSingleton<IProductRepository>(sp => sp.GetRequiredService<InMemoryProductRepository>());
+            services.AddSingleton<IUnitOfWork, FakeUnitOfWork>();
         });
-    }
-
-    public async Task InitializeAsync()
-    {
-        await _postgres.StartAsync();
-
-        // Apply migrations
-        using var scope = Services.CreateScope();
-        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
-        await db.Database.MigrateAsync();
-    }
-
-    public new async Task DisposeAsync()
-    {
-        await _postgres.DisposeAsync();
-        await base.DisposeAsync();
     }
 }
 ```
 
 ```csharp
-// Tests/Orders/CreateOrderTests.cs
-public class CreateOrderTests(ApiFixture fixture) : IClassFixture<ApiFixture>
+// Fakes/InMemoryProductRepository.cs — enforces the real contract, not a rubber stamp
+public sealed class InMemoryProductRepository : IProductRepository
 {
-    private readonly HttpClient _client = fixture.CreateClient();
+    private readonly Dictionary<Guid, Product> _byId = [];
+    private readonly HashSet<string> _skus = [];
+
+    public ValueTask<bool> SkuExistsAsync(string sku, CancellationToken ct) =>
+        ValueTask.FromResult(_skus.Contains(sku));
+
+    public ValueTask AddAsync(Product product, CancellationToken ct)
+    {
+        if (!_skus.Add(product.Sku.Value))          // real uniqueness invariant
+            throw new InvalidOperationException("Duplicate SKU inserted — repository contract violated.");
+        _byId[product.Id.Value] = product;
+        return ValueTask.CompletedTask;
+    }
+
+    public ValueTask<Product?> GetByIdAsync(ProductId id, CancellationToken ct) =>
+        ValueTask.FromResult(_byId.GetValueOrDefault(id.Value));
+}
+
+// Fakes/FakeUnitOfWork.cs — observable state instead of a mock verification
+public sealed class FakeUnitOfWork : IUnitOfWork
+{
+    public int SaveCallCount { get; private set; }
+    public ValueTask<int> SaveChangesAsync(CancellationToken ct)
+    {
+        SaveCallCount++;
+        return ValueTask.FromResult(1);
+    }
+}
+```
+
+```csharp
+// Tests/Products/CreateProductTests.cs
+public sealed class CreateProductTests(ApiFactory factory) : IClassFixture<ApiFactory>
+{
+    private readonly HttpClient _client = factory.CreateClient();
 
     [Fact]
-    public async Task CreateOrder_ReturnsCreated_WithValidRequest()
+    public async Task CreateProduct_ReturnsCreated_WithValidRequest()
     {
         // Arrange
-        var request = new CreateOrderRequest("customer-1", [new("product-1", 2)]);
+        var request = new CreateProductRequest("Widget", "SKU-1", 9.99m);
 
         // Act
-        var response = await _client.PostAsJsonAsync("/api/orders", request);
+        var response = await _client.PostAsJsonAsync("/api/products", request);
 
         // Assert
         Assert.Equal(HttpStatusCode.Created, response.StatusCode);
-
-        var order = await response.Content.ReadFromJsonAsync<OrderResponse>();
-        Assert.NotNull(order);
-        Assert.NotEqual(Guid.Empty, order.Id);
-        Assert.Contains("/api/orders/", response.Headers.Location?.ToString());
+        var product = await response.Content.ReadFromJsonAsync<ProductResponse>();
+        Assert.NotNull(product);
+        Assert.NotEqual(Guid.Empty, product.Id);
     }
 
     [Fact]
-    public async Task CreateOrder_ReturnsValidationProblem_WithEmptyItems()
+    public async Task CreateProduct_ReturnsConflict_WithDuplicateSku()
     {
         // Arrange
-        var request = new CreateOrderRequest("customer-1", []);
+        var request = new CreateProductRequest("Widget", "SKU-1", 9.99m);
+        await _client.PostAsJsonAsync("/api/products", request);
 
         // Act
-        var response = await _client.PostAsJsonAsync("/api/orders", request);
+        var response = await _client.PostAsJsonAsync("/api/products", request);
 
         // Assert
-        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
     }
 }
 ```
 
-### Testcontainers for Real Database Testing
+### Testing the BackgroundService, Health Checks, and DI Graph Directly
+
+The factory above deliberately swaps fakes — so it never runs the real `OutboxProcessor` (`BackgroundService`), the real `IHealthCheck`, or proves the production DI graph resolves. Those need direct tests. Missing this is the single biggest gap in fake-based suites.
 
 ```csharp
-// For SQL Server
-private readonly MsSqlContainer _mssql = new MsSqlBuilder()
-    .WithImage("mcr.microsoft.com/mssql/server:2022-latest")
-    .Build();
+// Prove the real Infrastructure DI graph resolves — catches Singleton-consuming-Scoped
+// (host throws), missing registrations, and captive dependencies.
+[Fact]
+public void AddInfrastructure_BuildsValidScopedGraph()
+{
+    // Arrange
+    var services = new ServiceCollection();
+    services.AddSingleton(TimeProvider.System);
+    services.AddInfrastructure(BuildConfiguration());   // the REAL registration, no fakes
 
-// For PostgreSQL
-private readonly PostgreSqlContainer _postgres = new PostgreSqlBuilder()
-    .WithImage("postgres:17")
-    .Build();
+    // Act — validateScopes:true throws if a Singleton captures a Scoped service
+    using var provider = services.BuildServiceProvider(validateScopes: true);
+    var hosted = provider.GetServices<IHostedService>();
 
-// For Redis
-private readonly RedisContainer _redis = new RedisBuilder()
-    .WithImage("redis:7")
-    .Build();
+    // Assert
+    Assert.Contains(hosted, h => h is OutboxProcessor);
+}
+
+// Construct a health check in isolation and assert its verdict.
+[Fact]
+public async Task OutboxHealthCheck_WhenBacklogExceedsThreshold_ReportsUnhealthy()
+{
+    // Arrange
+    var repo = new InMemoryOutboxRepository();
+    repo.SeedUnprocessed(count: 5_000);
+    var check = new OutboxBacklogHealthCheck(repo, threshold: 1_000);
+
+    // Act
+    var result = await check.CheckHealthAsync(new HealthCheckContext(), CancellationToken.None);
+
+    // Assert
+    Assert.Equal(HealthStatus.Unhealthy, result.Status);
+}
+
+// Drive the BackgroundService loop directly with a real scope factory + fakes behind it.
+[Fact]
+public async Task OutboxProcessor_PublishesUnprocessedMessages()
+{
+    // Arrange
+    var outbox = new InMemoryOutboxRepository();
+    outbox.SeedUnprocessed(count: 3);
+    var publisher = new RecordingEventPublisher();
+    var processor = new OutboxProcessor(BuildScopeFactory(outbox, publisher), TimeProvider.System);
+
+    // Act
+    await processor.ProcessBatchAsync(CancellationToken.None);   // exposed for testability
+
+    // Assert
+    Assert.Equal(3, publisher.PublishedCount);
+    Assert.Equal(0, outbox.UnprocessedCount);
+}
+```
+
+### Testcontainers — Fallback Only (EF Fallback Path)
+
+Only when a project takes the deliberate EF Core / `DbContext`-direct fallback (see `vertical-slice`) do you need a real database in tests. Then use Testcontainers with the real provider — never the EF in-memory provider, which has different behavior (no constraints, no transactions, no SQL translation). This is not the reference-stack default.
+
+```csharp
+// FALLBACK ONLY — real database for the EF-based VSA fallback stack
+private readonly PostgreSqlContainer _postgres = new PostgreSqlBuilder().WithImage("postgres:17").Build();
+// ... services.RemoveAll<DbContextOptions<AppDbContext>>(); services.AddDbContext(o => o.UseNpgsql(...));
 ```
 
 ### Verify Snapshot Testing
@@ -166,13 +234,14 @@ Use Verify for complex response objects where manual assertions would be fragile
 
 ```csharp
 [Fact]
-public async Task GetOrder_MatchesSnapshot()
+public async Task GetProduct_MatchesSnapshot()
 {
     // Arrange
-    await SeedOrder(fixture);
+    var factory = new ApiFactory();
+    var client = factory.CreateClient();
 
     // Act
-    var response = await _client.GetAsync("/api/orders/known-id");
+    var response = await client.GetAsync("/api/products/known-id");
     var content = await response.Content.ReadAsStringAsync();
 
     // Assert — compares against a stored .verified.txt file
@@ -180,71 +249,49 @@ public async Task GetOrder_MatchesSnapshot()
 }
 ```
 
-On first run, Verify creates a `.verified.txt` file. On subsequent runs, it compares output. If the output changes, the test fails and shows a diff.
+On first run, Verify creates a `.verified.txt` file. On subsequent runs, it compares output and fails with a diff if it changes.
 
 ### Test Data Builders
 
 ```csharp
-public class OrderBuilder
+public sealed class ProductBuilder
 {
-    private string _customerId = "default-customer";
-    private List<OrderItem> _items = [new("product-1", 1, 9.99m)];
-    private OrderStatus _status = OrderStatus.Pending;
+    private string _name = "default-widget";
+    private string _sku = "SKU-DEFAULT";
+    private decimal _price = 9.99m;
 
-    public OrderBuilder WithCustomer(string customerId)
-    {
-        _customerId = customerId;
-        return this;
-    }
+    public ProductBuilder WithSku(string sku) { _sku = sku; return this; }
+    public ProductBuilder WithPrice(decimal price) { _price = price; return this; }
 
-    public OrderBuilder WithItems(params OrderItem[] items)
-    {
-        _items = [..items];
-        return this;
-    }
-
-    public OrderBuilder WithStatus(OrderStatus status)
-    {
-        _status = status;
-        return this;
-    }
-
-    public Order Build() => Order.Create(_customerId, _items, _status);
+    public Product Build() => Product.Create(_name, _sku, _price).Value;
 }
 
-// Usage in tests
-var order = new OrderBuilder()
-    .WithCustomer("vip-customer")
-    .WithStatus(OrderStatus.Confirmed)
-    .Build();
+// Usage
+var product = new ProductBuilder().WithSku("SKU-VIP").WithPrice(49.99m).Build();
 ```
 
 ### Testing Time-Dependent Code
 
-Use `TimeProvider` (built into .NET 8+) and `FakeTimeProvider` from `Microsoft.Extensions.TimeProvider.Testing`.
+Use `TimeProvider` and `FakeTimeProvider` from `Microsoft.Extensions.TimeProvider.Testing`.
 
 ```csharp
 [Fact]
-public async Task ExpireOrders_MarksOldPendingOrdersAsExpired()
+public async Task ExpireProducts_MarksStalePendingAsExpired()
 {
     // Arrange
     var clock = new FakeTimeProvider(new DateTimeOffset(2025, 6, 1, 0, 0, 0, TimeSpan.Zero));
-    var db = CreateDb();
-    var order = Order.Create("customer-1", items, clock.GetUtcNow());
-    db.Orders.Add(order);
-    await db.SaveChangesAsync();
-
-    // Advance time past expiry threshold
+    var repo = new InMemoryProductRepository();
+    var product = Product.Create("Widget", "SKU-1", 9.99m).Value;
+    await repo.AddAsync(product, CancellationToken.None);
     clock.Advance(TimeSpan.FromDays(31));
-
-    var handler = new ExpireOrders.Handler(db, clock);
+    var handler = new ExpireProductsCommandHandler(repo, new FakeUnitOfWork(), clock);
 
     // Act
-    await handler.Handle(new ExpireOrders.Command(), CancellationToken.None);
+    await handler.Handle(new ExpireProductsCommand(), CancellationToken.None);
 
     // Assert
-    var updated = await db.Orders.FindAsync(order.Id);
-    Assert.Equal(OrderStatus.Expired, updated!.Status);
+    var updated = await repo.GetByIdAsync(product.Id, CancellationToken.None);
+    Assert.Equal(ProductStatus.Expired, updated!.Status);
 }
 ```
 
@@ -253,47 +300,66 @@ public async Task ExpireOrders_MarksOldPendingOrdersAsExpired()
 Use the pattern: `MethodName_StateUnderTest_ExpectedBehavior`
 
 ```csharp
-[Fact] public async Task CreateOrder_WithValidItems_ReturnsSuccessResult() { }
-[Fact] public async Task CreateOrder_WithEmptyItems_ReturnsValidationError() { }
-[Fact] public async Task GetOrder_WithNonExistentId_ReturnsNotFound() { }
-[Fact] public async Task CancelOrder_WhenAlreadyShipped_ReturnsConflict() { }
+[Fact] public async Task Handle_WithValidCommand_ReturnsProductId() { }
+[Fact] public async Task Handle_WithDuplicateSku_ReturnsConflict() { }
+[Fact] public async Task GetProduct_WithNonExistentId_ReturnsNotFound() { }
 ```
 
 ## Anti-patterns
 
-### Don't Use In-Memory Database for Integration Tests
+### Don't Use a Rubber-Stamp Fake or the EF In-Memory Provider
 
 ```csharp
-// BAD — hides real SQL behavior, transactions, constraints
-services.AddDbContext<AppDbContext>(options =>
-    options.UseInMemoryDatabase("TestDb"));
+// BAD — the EF in-memory provider hides real SQL behavior, transactions, constraints;
+// on the reference stack there is no EF provider to swap in the first place.
+services.AddDbContext<AppDbContext>(o => o.UseInMemoryDatabase("TestDb"));
 
-// GOOD — Testcontainers with real database
-services.AddDbContext<AppDbContext>(options =>
-    options.UseNpgsql(testContainer.GetConnectionString()));
+// GOOD — a handwritten fake that enforces the real contract (SKU uniqueness here)
+public sealed class InMemoryProductRepository : IProductRepository
+{
+    private readonly HashSet<string> _skus = [];
+    public ValueTask AddAsync(Product p, CancellationToken ct)
+    {
+        if (!_skus.Add(p.Sku.Value))
+            throw new InvalidOperationException("Duplicate SKU — contract violated.");
+        return ValueTask.CompletedTask;
+    }
+}
+```
+
+### Don't Assume a Fake-Swapping Factory Tested the Real Wiring
+
+```csharp
+// BAD — factory removed the hosted service and health checks, so the OutboxProcessor
+// and DI graph are never exercised; a broken registration ships green.
+builder.ConfigureServices(s => { s.RemoveAll<IHostedService>(); s.RemoveAll<IHealthCheck>(); });
+// ...and no other test ever touches them.
+
+// GOOD — test them directly, against the REAL registration
+services.AddInfrastructure(config);
+using var provider = services.BuildServiceProvider(validateScopes: true);
+Assert.Contains(provider.GetServices<IHostedService>(), h => h is OutboxProcessor);
 ```
 
 ### Don't Test Implementation Details
 
 ```csharp
-// BAD — testing that a specific repository method was called
-mock.Verify(x => x.AddAsync(It.IsAny<Order>()), Times.Once);
-mock.Verify(x => x.SaveChangesAsync(), Times.Once);
+// BAD — verifying a specific method was called on a mock
+mock.Verify(x => x.AddAsync(It.IsAny<Product>()), Times.Once);
 
-// GOOD — test the observable outcome
-var order = await db.Orders.FindAsync(orderId);
-Assert.NotNull(order);
-Assert.Equal(OrderStatus.Created, order.Status);
+// GOOD — assert the observable outcome via the fake's state
+Assert.NotNull(await repo.GetByIdAsync(id, ct));
+Assert.Equal(1, uow.SaveCallCount);
 ```
 
 ### Don't Share Mutable State Between Tests
 
 ```csharp
-// BAD — static shared state
-private static readonly AppDbContext SharedDb = CreateDb();
+// BAD — static shared fake accumulates state across tests
+private static readonly InMemoryProductRepository Shared = new();
 
-// GOOD — fresh state per test (or use IAsyncLifetime for shared fixtures)
-private AppDbContext CreateDb() => new(new DbContextOptionsBuilder<AppDbContext>()...);
+// GOOD — fresh fake per test, or a fresh factory per class fixture
+private readonly InMemoryProductRepository _repo = new();
 ```
 
 ### Don't Write Assertion-Free Tests
@@ -301,21 +367,14 @@ private AppDbContext CreateDb() => new(new DbContextOptionsBuilder<AppDbContext>
 ```csharp
 // BAD — no assertion, only checks it doesn't throw
 [Fact]
-public async Task CreateOrder_Works()
-{
-    await service.CreateAsync(request);
-    // "it didn't throw, so it works!" — NO
-}
+public async Task CreateProduct_Works() => await handler.Handle(command, default);
 
 // GOOD — assert the expected outcome
 [Fact]
-public async Task CreateOrder_PersistsOrderToDatabase()
+public async Task CreateProduct_PersistsToRepository()
 {
-    var result = await service.CreateAsync(request);
-
-    var persisted = await db.Orders.FindAsync(result.Value.Id);
-    Assert.NotNull(persisted);
-    Assert.Equal(request.CustomerId, persisted.CustomerId);
+    var result = await handler.Handle(command, default);
+    Assert.NotNull(await repo.GetByIdAsync(new ProductId(result.Value), default));
 }
 ```
 
@@ -323,12 +382,15 @@ public async Task CreateOrder_PersistsOrderToDatabase()
 
 | Scenario | Recommendation |
 |----------|---------------|
-| Testing an API endpoint | `WebApplicationFactory` integration test |
-| Testing business logic in isolation | Unit test with fakes/stubs |
-| Database-dependent tests | Testcontainers (real DB) |
+| Testing an API endpoint | `WebApplicationFactory` over in-memory fakes |
+| Testing a command/query handler | Direct unit test with `InMemoryProductRepository` + `FakeUnitOfWork` |
+| Verifying the DI graph resolves | Build the real `AddInfrastructure()` graph with `validateScopes: true` |
+| Testing a `BackgroundService` (outbox) | Construct it directly with a scope factory over fakes |
+| Testing an `IHealthCheck` | Construct the check in isolation, assert `HealthStatus` |
+| EF Core fallback stack needs a DB | Testcontainers (real provider) — fallback only, never in-memory provider |
 | Complex response validation | Verify snapshot testing |
 | Time-dependent logic | `FakeTimeProvider` |
 | External API dependency | `WireMock.Net` or `HttpMessageHandler` stub |
+| Third-party boundary you don't own | Mock it (NSubstitute); never mock code you own |
 | Parameterized test cases | `[Theory]` with `[InlineData]` or `[MemberData]` |
-| Test data setup | Builder pattern |
-| Shared expensive fixture | `IClassFixture<T>` with `IAsyncLifetime` |
+| Shared expensive fixture | `IClassFixture<T>` |

@@ -14,10 +14,11 @@ description: >
 
 ## Core Principles
 
-1. **Central package management** — Use `Directory.Packages.props` to manage NuGet package versions in one place. No version numbers in individual `.csproj` files.
-2. **Shared build properties** — Use `Directory.Build.props` for common settings (target framework, nullable, implicit usings). Don't repeat in every project.
-3. **.slnx for solutions** — The new XML-based solution format is cleaner and more merge-friendly than the legacy `.sln` format.
-4. **src/tests separation** — Source projects in `src/`, test projects in `tests/`. Clear boundary.
+1. **Four layer projects by default** — A new service splits into `.Domain`, `.Application`, `.Infrastructure`, and `.Api`, referencing inward (`Domain ← Application ← Infrastructure ← Api`). Feature folders live **inside** `.Application`, never as a top-level `Features/` folder under `.Api`. This is the reference stack (see `clean-architecture` / `architecture-advisor`), independent of team size.
+2. **Central package management** — Use `Directory.Packages.props` to manage NuGet versions in one place. No version numbers in individual `.csproj` files.
+3. **Shared build properties** — Use `Directory.Build.props` for common settings (target framework, `LangVersion`, nullable, AOT flags). Don't repeat in every project.
+4. **.slnx for solutions** — The new XML-based solution format is cleaner and more merge-friendly than the legacy `.sln`.
+5. **src/tests separation** — Source projects in `src/`, test projects in `tests/`. Clear boundary.
 
 ## Patterns
 
@@ -25,21 +26,24 @@ description: >
 
 ```
 MyApp/
-├── MyApp.slnx                       # Solution file
-├── Directory.Build.props             # Shared MSBuild properties
+├── MyApp.slnx                       # Solution file (.slnx)
+├── Directory.Build.props             # Shared MSBuild properties (incl. AOT flags)
 ├── Directory.Packages.props          # Central package management
 ├── .editorconfig                     # Code style rules
-├── .gitignore
 ├── global.json                       # SDK version pinning
 ├── src/
-│   ├── MyApp.Api/                    # Web API (entry point)
-│   │   ├── MyApp.Api.csproj
-│   │   ├── Program.cs
-│   │   └── Features/
-│   ├── MyApp.Domain/                 # Domain entities, value objects (optional)
+│   ├── MyApp.Domain/                 # Aggregates, value objects, repo interfaces — no NuGet refs
 │   │   └── MyApp.Domain.csproj
-│   └── MyApp.Infrastructure/         # EF Core, external services (optional)
-│       └── MyApp.Infrastructure.csproj
+│   ├── MyApp.Application/            # Commands/queries, handlers, abstractions
+│   │   ├── MyApp.Application.csproj
+│   │   └── Products/                 # Feature folders live HERE, inside Application
+│   │       ├── Commands/
+│   │       └── Queries/
+│   ├── MyApp.Infrastructure/         # ADO.NET repos, UnitOfWork, Service Bus, config
+│   │   └── MyApp.Infrastructure.csproj
+│   └── MyApp.Api/                    # Composition root: Program.cs, endpoints, DI (AOT-published)
+│       ├── MyApp.Api.csproj
+│       └── Endpoints/
 └── tests/
     └── MyApp.Api.Tests/
         └── MyApp.Api.Tests.csproj
@@ -51,11 +55,14 @@ MyApp/
 <Project>
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
-    <LangVersion>14</LangVersion>
+    <LangVersion>preview</LangVersion>            <!-- C# 14 -->
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <EnforceCodeStyleInBuild>true</EnforceCodeStyleInBuild>
+    <!-- Every project is AOT-clean; the API adds PublishAot in its own .csproj -->
+    <IsAotCompatible>true</IsAotCompatible>
+    <IsTrimmable>true</IsTrimmable>
   </PropertyGroup>
 </Project>
 ```
@@ -71,23 +78,24 @@ MyApp/
   <ItemGroup>
     <!-- Versions below are illustrative — resolve the current stable versions
          with `dotnet add package <name>` (no --version flag); see the packages rule -->
-    <!-- ASP.NET Core -->
+    <!-- CQRS (source-generated, AOT-safe) -->
     <PackageVersion Include="Mediator.Abstractions" Version="3.0.0" />
     <PackageVersion Include="Mediator.SourceGenerator" Version="3.0.0" />
-    <PackageVersion Include="FluentValidation.DependencyInjectionExtensions" Version="12.0.0" />
 
-    <!-- Data -->
-    <PackageVersion Include="Microsoft.EntityFrameworkCore" Version="10.0.0" />
-    <PackageVersion Include="Npgsql.EntityFrameworkCore.PostgreSQL" Version="10.0.0" />
+    <!-- Data — ADO.NET, no ORM (EF Core AOT support is incomplete) -->
+    <PackageVersion Include="Microsoft.Data.SqlClient" Version="6.0.0" />
+
+    <!-- API surface -->
+    <PackageVersion Include="Microsoft.AspNetCore.OpenApi" Version="10.0.0" />
+    <PackageVersion Include="Scalar.AspNetCore" Version="2.0.0" />
 
     <!-- Observability -->
     <PackageVersion Include="Serilog.AspNetCore" Version="9.0.0" />
     <PackageVersion Include="OpenTelemetry.Extensions.Hosting" Version="1.10.0" />
 
-    <!-- Testing -->
+    <!-- Testing — in-memory fakes + WebApplicationFactory, no Testcontainers -->
     <PackageVersion Include="xunit.v3" Version="1.0.0" />
     <PackageVersion Include="Microsoft.AspNetCore.Mvc.Testing" Version="10.0.0" />
-    <PackageVersion Include="Testcontainers.PostgreSql" Version="4.0.0" />
   </ItemGroup>
 </Project>
 ```
@@ -96,20 +104,22 @@ MyApp/
 
 ```xml
 <Project Sdk="Microsoft.NET.Sdk.Web">
-  <!-- No TargetFramework here — inherited from Directory.Build.props -->
+  <!-- API project: TargetFramework/LangVersion/AOT flags inherited from Directory.Build.props -->
+  <PropertyGroup>
+    <PublishAot>true</PublishAot>          <!-- API is the AOT-published composition root -->
+  </PropertyGroup>
 
   <ItemGroup>
     <!-- No Version attribute — managed centrally -->
     <PackageReference Include="Mediator.Abstractions" />
-    <PackageReference Include="Mediator.SourceGenerator" />
-    <PackageReference Include="FluentValidation.DependencyInjectionExtensions" />
-    <PackageReference Include="Microsoft.EntityFrameworkCore" />
-    <PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" />
+    <PackageReference Include="Mediator.SourceGenerator" />   <!-- analyzer: API project ONLY -->
+    <PackageReference Include="Microsoft.AspNetCore.OpenApi" />
+    <PackageReference Include="Scalar.AspNetCore" />
     <PackageReference Include="Serilog.AspNetCore" />
   </ItemGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\MyApp.Domain\MyApp.Domain.csproj" />
+    <ProjectReference Include="..\MyApp.Application\MyApp.Application.csproj" />
     <ProjectReference Include="..\MyApp.Infrastructure\MyApp.Infrastructure.csproj" />
   </ItemGroup>
 </Project>
@@ -131,9 +141,10 @@ MyApp/
 ```xml
 <Solution>
   <Folder Name="/src/">
-    <Project Path="src/MyApp.Api/MyApp.Api.csproj" />
     <Project Path="src/MyApp.Domain/MyApp.Domain.csproj" />
+    <Project Path="src/MyApp.Application/MyApp.Application.csproj" />
     <Project Path="src/MyApp.Infrastructure/MyApp.Infrastructure.csproj" />
+    <Project Path="src/MyApp.Api/MyApp.Api.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/MyApp.Api.Tests/MyApp.Api.Tests.csproj" />
@@ -147,8 +158,8 @@ MyApp/
 |---------|-----------|---------|
 | Solution | `CompanyName.AppName` or `AppName` | `MyApp.slnx` |
 | Project | `AppName.Layer` | `MyApp.Api`, `MyApp.Domain` |
-| Namespace | Matches folder path | `MyApp.Api.Features.Orders` |
-| Feature folder | PascalCase, plural | `Features/Orders/` |
+| Namespace | Matches folder path | `MyApp.Application.Orders.Commands` |
+| Feature folder | PascalCase, plural, inside `.Application` | `Application/Orders/` |
 | Test project | `ProjectName.Tests` | `MyApp.Api.Tests` |
 
 ## Anti-patterns
@@ -202,6 +213,7 @@ tests/
 | Shared build settings | `Directory.Build.props` |
 | SDK version pinning | `global.json` |
 | Common using directives | Global usings in `Directory.Build.props` |
-| Small API (1-2 devs) | Single project (`MyApp.Api`) |
-| Medium API (3-5 devs) | 2-3 projects (`Api`, `Domain`, `Infrastructure`) |
-| Large / modular app | Module-per-project with shared `Contracts` |
+| New long-lived service | Four projects (`.Domain`, `.Application`, `.Infrastructure`, `.Api`) — the reference default |
+| Where feature folders go | Inside `.Application` (`Orders/Commands/`, `Orders/Queries/`), never under `.Api` |
+| Large / modular app | Module-per-project group, each using the four-layer stack, with shared `Contracts` |
+| Thin CRUD / short-lived MVP, no AOT need | Single-project Vertical Slice (`vertical-slice`) — deliberate fallback |

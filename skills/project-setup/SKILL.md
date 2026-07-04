@@ -41,12 +41,17 @@ Ask about each dimension with a recommended default:
 
 | Dimension | Options | Default |
 |-----------|---------|---------|
-| Database | PostgreSQL, SQL Server, SQLite | PostgreSQL |
-| Auth | JWT Bearer, OIDC (Keycloak/Auth0), None | JWT Bearer |
+| Native AOT | `PublishAot` (CreateSlimBuilder, zero reflection), No (fallback) | **AOT** |
+| Data access | ADO.NET + stored procedures, EF Core `DbContext`-direct (fallback) | **ADO.NET + stored procs** |
+| Database | SQL Server, PostgreSQL, SQLite | SQL Server |
+| Auth | Entra ID JWT Bearer, OIDC (Keycloak/Auth0), None | Entra ID JWT Bearer |
 | Caching | HybridCache, Redis, None | HybridCache |
-| Messaging | Wolverine (RabbitMQ), MassTransit, None | None (add later) |
-| Observability | Serilog + OpenTelemetry, Basic logging | Serilog + OTEL |
+| Messaging | Transactional outbox + CDC → Service Bus, Wolverine/MassTransit (non-AOT), None | Outbox + CDC |
+| Observability | Serilog (code config) + OpenTelemetry, Basic logging | Serilog + OTEL |
 | Resilience | Polly v8 pipelines, Basic retry | Polly v8 |
+
+> Wolverine / MassTransit are reflection-based and **not AOT-compatible** — only
+> offer them on the EF Core fallback stack.
 
 **Step 4: Generate CLAUDE.md**
 Generate a customized CLAUDE.md with all choices baked in:
@@ -56,14 +61,21 @@ Generate a customized CLAUDE.md with all choices baked in:
 
 ## Architecture
 This project uses [Selected Architecture].
+Reference stack default: Native-AOT Clean Architecture (four layers:
+Domain ← Application ← Infrastructure ← Api) + tactical DDD + CQRS via
+source-generated Mediator + Result pattern + transactional outbox.
 [Architecture-specific conventions and rules]
 
 ## Tech Stack
-- **Runtime**: .NET 10 / C# 14
-- **Database**: [Selected] with EF Core 10
-- **Auth**: [Selected]
+- **Runtime**: .NET 10 / C# 14, Native AOT (`PublishAot`, `CreateSlimBuilder`, zero runtime reflection)
+- **Data access**: [Selected — default ADO.NET + stored procedures via Microsoft.Data.SqlClient; repository interfaces in Domain; scoped UnitOfWork]
+- **Serialization**: source-generated System.Text.Json (`JsonSerializerContext` per boundary)
+- **Endpoints**: explicit `IEndpointRegistrar` (no assembly scanning)
+- **Auth**: [Selected — default Entra ID JWT Bearer, `.RequireAuthorization()` per group]
 - **Caching**: [Selected]
-- **Observability**: [Selected]
+- **Messaging**: [Selected — default transactional outbox + CDC → Service Bus]
+- **Observability**: [Selected — Serilog configured in code + OpenTelemetry]
+- **Testing**: xUnit v3 + handwritten in-memory fakes + `WebApplicationFactory`
 
 ## Conventions
 [Architecture-specific patterns, naming, folder structure]
@@ -176,9 +188,9 @@ Auth: [AUTH_METHOD]
 ```markdown
 <!-- GOOD — Fully populated from the conversation -->
 ## Architecture
-This project uses Vertical Slice Architecture.
-Database: PostgreSQL with EF Core 10
-Auth: JWT Bearer with ASP.NET Core Identity
+This project uses Native-AOT Clean Architecture (four layers) + tactical DDD.
+Data access: ADO.NET + stored procedures (Microsoft.Data.SqlClient), scoped UnitOfWork
+Auth: Entra ID JWT Bearer, `.RequireAuthorization()` on every endpoint group
 ```
 
 ### Health Check Without MCP Tools

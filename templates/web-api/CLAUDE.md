@@ -4,67 +4,57 @@
 
 ## Project Context
 
-This is a .NET 10 REST API. Choose an architecture that fits your domain complexity (run the `architecture-advisor` skill for guidance). The architecture section below shows folder structures for VSA, Clean Architecture, and DDD — pick one and remove the others.
+This is a .NET 10 REST API built on the kit's reference architecture: **Native-AOT Clean Architecture (four layer projects) + tactical DDD + CQRS via source-generated Mediator + Result pattern + ADO.NET/stored procedures + transactional outbox**. Run the `architecture-advisor` skill for the full rationale. This is the single default; deviate to Vertical Slice + EF Core (the `vertical-slice` skill) only when AOT is not required and the domain is thin — and document why.
 
 ## Tech Stack
 
-- **.NET 10** / C# 14
-- **ASP.NET Core Minimal APIs** — `IEndpointGroup` per feature with `app.MapEndpoints()` auto-discovery
-- **Entity Framework Core** — default ORM with PostgreSQL/SQL Server
-- **Mediator** (source-generated, MIT) or Wolverine or raw handlers — command/query dispatch
-- **FluentValidation** — request validation
-- **Serilog** — structured logging
-- **xUnit v3** + **Testcontainers** — testing
+- **.NET 10** / C# 14 (`LangVersion=preview`)
+- **Native AOT** — `PublishAot=true`, `WebApplication.CreateSlimBuilder(args)`, `IsAotCompatible`/`IsTrimmable` on every project. Zero runtime reflection. HTTP-only behind TLS-terminating ingress.
+- **ASP.NET Core Minimal APIs** — explicit `IEndpointRegistrar` per feature, registered in DI and looped in `Program.cs` (no assembly scanning)
+- **Source-generated `Mediator`** (martinothamar: `Mediator.Abstractions` + `Mediator.SourceGenerator`) — `ICommand`/`IQuery`/`ICommandHandler`/`IQueryHandler`. Analyzer in the **API project only**.
+- **ADO.NET + stored procedures** (`Microsoft.Data.SqlClient`) — repository interfaces in Domain, implementations in Infrastructure, scoped `UnitOfWork`
+- **Result pattern** — `Result<T>` / `Error(Code, Message)`; errors mapped to HTTP status at the endpoint
+- **Transactional outbox + CDC** — integration events written in the same transaction, published by a `BackgroundService`
+- **Source-generated JSON** — `JsonSerializerContext` per boundary (never raw `JsonSerializer.Serialize<T>`)
+- **OpenAPI + Scalar** — `Microsoft.AspNetCore.OpenApi` (no Swashbuckle)
+- **Serilog** — configured in code (not `ReadFrom.Configuration`)
+- **xUnit v3** + **`WebApplicationFactory`** + handwritten in-memory fakes — testing (no Testcontainers, no EF in-memory provider)
 
 ## Architecture
 
-Choose one of the following structures and delete the others:
-
-### Option A: Vertical Slice Architecture (best for CRUD-heavy, small-medium teams)
+Four layer projects; dependencies point inward (`Domain ← Application ← Infrastructure ← Api`). Feature folders live **inside** `.Application`, never as a top-level layout.
 
 ```
 src/
-  [ProjectName].Api/
-    Features/
-      [Feature]/
-        [Operation].cs          # Command/Query + Handler + Response
-    Common/
-      Behaviors/                # Mediator pipeline behaviors
-      Persistence/              # DbContext, configurations
-      Extensions/               # Service registration helpers
-    Program.cs
-```
-
-### Option B: Clean Architecture (best for medium complexity, long-lived systems)
-
-```
-src/
-  [ProjectName].Domain/         # Entities, interfaces, domain logic (no dependencies)
-  [ProjectName].Application/    # Use cases, DTOs, validation (references Domain)
-  [ProjectName].Infrastructure/ # EF Core, external services (references Application + Domain)
-  [ProjectName].Api/            # Endpoints, middleware (references all)
-```
-
-### Option C: DDD + Clean Architecture (best for complex domains)
-
-```
-src/
-  [ProjectName].Domain/         # Aggregates, value objects, domain events, domain services
-  [ProjectName].Application/    # Use cases orchestrating aggregates
-  [ProjectName].Infrastructure/ # Persistence, external service adapters
-  [ProjectName].Api/            # Thin endpoints
+  [ProjectName].Domain/         # Aggregates, value objects, domain events, strongly-typed IDs,
+                                #   repository INTERFACES. References NO NuGet packages.
+  [ProjectName].Application/    # Commands/queries + handlers organized by feature, abstractions.
+    Products/                   #   References Domain only.
+      Commands/
+        CreateProduct.cs        # Command + Handler + validation
+      Queries/
+        GetProduct.cs           # Query + Handler + read DTO
+  [ProjectName].Infrastructure/ # ADO.NET repos, UnitOfWork, outbox, Service Bus, config.
+                                #   References Application + Domain.
+  [ProjectName].Api/            # Composition root — Program.cs, IEndpointRegistrar groups,
+                                #   DI, middleware, JsonSerializerContext. References all.
 ```
 
 ### Tests
 
 ```
 tests/
-  [ProjectName].Api.Tests/      # (or [ProjectName].Tests for CA/DDD)
-    Features/
+  [ProjectName].Tests/
+    Endpoints/
       [Feature]/
-        [Operation]Tests.cs
-    Fixtures/
-      ApiFixture.cs             # WebApplicationFactory + Testcontainers
+        [Operation]Tests.cs     # Real HTTP pipeline via WebApplicationFactory over fakes
+    Fakes/
+      InMemoryProductRepository.cs   # Enforces real behaviour (e.g. SKU uniqueness)
+      FakeUnitOfWork.cs              # Exposes SaveCallCount
+      FakeOutboxRepository.cs        # Exposes published messages
+    Infrastructure/
+      OutboxProcessorTests.cs        # Hosted services / DI graph tested DIRECTLY
+      HealthCheckTests.cs
 ```
 
 ## Coding Standards
@@ -81,18 +71,20 @@ tests/
 Load these dotnet-claude-kit skills for context:
 
 - `modern-csharp` — C# 14 language features and idioms
-- `architecture-advisor` — Run for new projects to choose the best architecture
-- `vertical-slice` — Feature folder structure and handler patterns (if using VSA)
-- `clean-architecture` — Layered project structure with dependency inversion (if using CA)
-- `ddd` — Aggregates, value objects, domain events (if using DDD)
-- `minimal-api` — Endpoint routing, TypedResults, OpenAPI metadata
-- `ef-core` — DbContext patterns, query optimization, migrations
-- `testing` — xUnit v3, WebApplicationFactory, Testcontainers
-- `error-handling` — Result pattern, ProblemDetails
-- `authentication` — JWT/OIDC if auth is needed
-- `logging` — Serilog, OpenTelemetry
-- `configuration` — Options pattern, secrets management
-- `dependency-injection` — Service registration patterns
+- `architecture-advisor` — Run for new projects; prescribes and explains the reference stack
+- `clean-architecture` — Four-layer project structure and dependency rules
+- `ddd` — Aggregates, value objects, domain events, strongly-typed IDs
+- `messaging` — Source-generated Mediator, pipeline behaviours, transactional outbox
+- `minimal-api` — `IEndpointRegistrar` wiring, TypedResults, OpenAPI metadata
+- `error-handling` — Result pattern, Error factories, ProblemDetails
+- `container-publish` — Native AOT Docker build and publish
+- `openapi` / `scalar` / `api-versioning` — API documentation and versioning
+- `authentication` — Entra ID JWT bearer, `.RequireAuthorization()` per group
+- `serilog` / `opentelemetry` — Structured logging and telemetry
+- `configuration` — Options pattern, Azure App Configuration + Key Vault
+- `dependency-injection` — Service registration, scoped vs singleton lifetimes
+- `testing` — xUnit v3, WebApplicationFactory, in-memory fakes
+- `vertical-slice` — The simpler fallback (EF Core) when AOT is not needed
 - `workflow-mastery` — Parallel worktrees, verification loops, subagent patterns, context discipline
 - `instinct-system` — Capture corrections, instincts, and discoveries as persistent learning
 - `wrap-up` — Structured session handoff to `.claude/handoff.md`
@@ -105,7 +97,7 @@ Use `cwm-roslyn-navigator` tools to minimize token consumption:
 
 - **Before modifying a type** — Use `find_symbol` to locate it, `get_public_api` to understand its surface
 - **Before adding a reference** — Use `find_references` to understand existing usage
-- **To understand architecture** — Use `get_project_graph` to see project dependencies
+- **To understand architecture** — Use `get_project_graph` to see project dependencies and verify the inward dependency direction
 - **To find implementations** — Use `find_implementations` instead of grep for interface/abstract class implementations
 - **To check for errors** — Use `get_diagnostics` after changes
 
@@ -121,20 +113,19 @@ dotnet run --project src/[ProjectName].Api
 # Run tests
 dotnet test
 
-# Add EF migration
-dotnet ef migrations add [Name] --project src/[ProjectName].Api
-
-# Apply migrations
-dotnet ef database update --project src/[ProjectName].Api
+# Publish Native AOT
+dotnet publish src/[ProjectName].Api -c Release -r linux-x64
 
 # Format check
 dotnet format --verify-no-changes
 ```
 
+> Schema changes are versioned SQL migration scripts (stored procedures + tables), applied by your migration runner — there is no `dotnet ef` step on this stack.
+
 ## Workflow
 
 - **Plan first** — Enter plan mode for any non-trivial task (3+ steps or architecture decisions). Iterate until the plan is solid before writing code.
-- **Verify before done** — Run `dotnet build` and `dotnet test` after changes. Use `get_diagnostics` via MCP to catch warnings. Ask: "Would a staff engineer approve this?"
+- **Verify before done** — Run `dotnet build` and `dotnet test` after changes. Use `get_diagnostics` via MCP to catch warnings, and publish AOT to catch trim/AOT warnings. Ask: "Would a staff engineer approve this?"
 - **Fix bugs autonomously** — When given a bug report, investigate and fix it without hand-holding. Check logs, errors, failing tests — then resolve them.
 - **Stop and re-plan** — If implementation goes sideways, STOP and re-plan. Don't push through a broken approach.
 - **Use subagents** — Offload research, exploration, and parallel analysis to subagents. One task per subagent for focused execution.
@@ -144,15 +135,23 @@ dotnet format --verify-no-changes
 
 Do NOT generate code that:
 
-- Defines endpoints in Program.cs — use `IEndpointGroup` per feature with `app.MapEndpoints()` auto-discovery
-- Manually wires MapGroup calls in Program.cs — Program.cs should never change when adding endpoints
+- Uses MediatR or any reflection-based mediation — use source-generated `Mediator` (analyzer in the API project only); MediatR emits IL2026/IL3050 under AOT
+- Uses EF Core or Dapper on the AOT path — use ADO.NET calling stored procedures (`{Entity}_{Verb}`, `CommandType.StoredProcedure`); EF Core's AOT support is incomplete and Dapper maps by reflection
+- Wraps data access in a generic repository over an ORM — put repository interfaces in Domain, ADO.NET implementations in Infrastructure, sharing a scoped `UnitOfWork`
+- Builds SQL text at runtime — every query/command calls a named stored procedure
+- Discovers endpoints by assembly scanning (`app.MapEndpoints()`, `Assembly.GetTypes()`, `Activator.CreateInstance`) — register each `IEndpointRegistrar` explicitly in DI and loop them in Program.cs
+- Defines endpoints inline in Program.cs — each feature gets its own `*Endpoints.cs` implementing `IEndpointRegistrar`
+- Calls `JsonSerializer.Serialize<T>` without a source-generated context — register a `JsonSerializerContext` per boundary
+- Uses `WebApplication.CreateBuilder` on an AOT service — use `CreateSlimBuilder`; never advertise an `https://` URL in launchSettings.json
+- Injects a scoped service into a `Singleton`/`BackgroundService` — inject `IServiceScopeFactory` and create a scope per unit of work
+- Dual-writes state and integration events — write the event to the outbox in the same SQL transaction; a background processor publishes afterwards
+- Throws exceptions for expected failures (not found / validation / conflict) — return a `Result<T>` mapped to HTTP status
 - Uses `DateTime.Now` — use `TimeProvider` injection instead
 - Creates `new HttpClient()` — use `IHttpClientFactory`
 - Uses `async void` — always return `Task`
 - Blocks with `.Result` or `.Wait()` — await instead
 - Uses `Results.Ok()` — use `TypedResults.Ok()` for OpenAPI
 - Returns domain entities from endpoints — always map to response DTOs
-- Creates repository abstractions over EF Core — use DbContext directly
-- Uses in-memory database for tests — use Testcontainers
-- Catches bare `Exception` — catch specific types, let the global handler catch the rest
+- Uses an in-memory database or Testcontainers for tests — use `WebApplicationFactory` over handwritten in-memory fakes, and test hosted services / health checks directly
+- Catches bare `Exception` — let the single `IExceptionHandler` at the boundary catch the genuinely unexpected
 - Uses string interpolation in log messages — use structured logging templates

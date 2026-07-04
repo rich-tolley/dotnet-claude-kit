@@ -15,58 +15,44 @@ Use this template when you're building:
 2. Replace `[ProjectName]` with your actual project name
 3. Replace `[Module]` references with your actual module names (e.g., Orders, Catalog, Identity)
 4. Update the **Tech Stack** section to match your dependencies
-5. Choose your handler approach (Mediator, Wolverine, or raw handlers) and update the feature file convention accordingly
-6. Remove any skills references that don't apply to your project
+5. Remove any skills references that don't apply to your project
 
 ## What's Included
 
-This template configures Claude Code to:
+This template configures Claude Code to apply the kit's reference stack — **Native-AOT Clean Architecture + tactical DDD + CQRS + Result pattern + ADO.NET/stored procedures + transactional outbox** — inside every module:
 
-- Follow a module-per-project structure with each module using its own internal architecture
+- Layer each module internally (`Domain`, `Application`, `Infrastructure`) with feature folders inside Application
 - Enforce strict module boundaries — no direct cross-module references
-- Use one DbContext per module with separate database schemas
-- Use Wolverine or MassTransit integration events for inter-module communication with the transactional outbox
-- Keep the Shared project thin — only contracts, primitives, and cross-cutting infrastructure
-- Use .NET 10 / C# 14 modern patterns
-- Use `IEndpointGroup` per feature with `app.MapEndpoints()` auto-discovery — no endpoints in Program.cs
-- Write tests scoped to individual modules and cross-module integration tests
-- Use the Result pattern for error handling
-- Follow structured logging with Serilog
+- Publish the Host with Native AOT (`PublishAot`, `CreateSlimBuilder`), zero runtime reflection
+- Dispatch intra-module commands/queries via source-generated `Mediator` (analyzer in the Host project only) — never MediatR
+- Access data with ADO.NET + stored procedures behind repository interfaces in each module's Domain, using a scoped `UnitOfWork` per module — no EF Core, no Dapper
+- Give each module its own schema and stored procedures — no shared tables
+- Communicate across modules via integration events written to a transactional outbox and published by a CDC processor — never dual-write
+- Wire endpoints with explicit `IEndpointRegistrar` registrations — no assembly scanning
+- Keep the Shared project thin — only contracts and primitives
+- Write tests with `WebApplicationFactory` over handwritten in-memory fakes, and test hosted services / DI graph directly
 
 ## Customization
 
-### Switching Handler Approach
+### Simpler Fallback for a Module (Vertical Slice + EF Core)
 
-The template defaults to Mediator (source-generated, MIT) for intra-module dispatch. To switch:
-
-**Wolverine:** Remove `IRequest<T>` references, use convention-based `Handle` methods. Wolverine also doubles as a message bus, which can replace a separate messaging library for inter-module messaging. See the `vertical-slice` and `messaging` skills.
-
-**Raw handlers:** Remove Mediator entirely, register handler classes in DI. See the `vertical-slice` skill for raw handler patterns.
-
-### Switching Messaging
-
-The template defaults to Wolverine for inter-module events (MIT licensed). Alternatives:
-
-**MassTransit:** The most mature message bus for .NET with saga state machines and extensive features. Note: requires a commercial license from v9.
-
-**In-process mediator:** For simpler applications where all modules run in the same process and you don't need durable messaging, you can use Mediator notifications. Note that this sacrifices the reliability of the transactional outbox.
+If a specific module is a thin CRUD context with no AOT requirement, it can use the deliberate simpler fallback — Vertical Slice + EF Core — behind the same module boundary. Run the `architecture-advisor` skill to confirm the trade-off and follow the `vertical-slice` and `ef-core` skills. Document why that module deviates from the reference stack; the rest of the monolith stays on it.
 
 ### Adding Modules
 
 When adding a new module:
 
-1. Create a new class library: `src/Modules/[NewModule]/[ProjectName].Modules.[NewModule]/`
-2. Add `Features/`, `Persistence/`, and `Consumers/` folders
-3. Create `[NewModule]Module.cs` with `Add[NewModule]Module` for DI registration
-4. Create endpoint classes implementing `IEndpointGroup` (auto-discovered — no Program.cs changes)
-5. Create a module-scoped `[NewModule]DbContext` with its own schema
-6. Add integration event records to the Shared contracts project as needed
-7. Create a corresponding test project under `tests/Modules/`
+1. Create the module's layer projects under `src/Modules/[NewModule]/` (`.Domain`, `.Application`, `.Infrastructure`)
+2. Add feature folders (`Products/Commands/`, `Products/Queries/`) inside its Application layer
+3. Create `[NewModule]Module.cs` with `Add[NewModule]Module` registering repositories, `UnitOfWork`, and `IEndpointRegistrar` groups
+4. Author stored procedures and a schema owned by the module (`{Module}_{Entity}_{Verb}`)
+5. Add integration event records to the Shared contracts project as needed
+6. Create a corresponding test project under `tests/Modules/` with in-memory fakes
+
+### Cross-Module Communication
+
+The template defaults to a transactional outbox + CDC processor publishing integration events to a broker (e.g. Azure Service Bus). This guarantees at-least-once delivery without dual-writing. Consumers must be idempotent and rely on broker duplicate detection. If a broker library is introduced, verify it is AOT-safe — many messaging libraries rely on reflection and will emit trim/AOT warnings.
 
 ### Database Strategy
 
-The template defaults to schema-per-module within a single database. Alternatives:
-
-**Separate databases per module:** Change each module's connection string in `appsettings.json`. This provides stronger isolation but adds operational complexity.
-
-**Single schema (not recommended):** Loses data isolation between modules. Only consider this for very small applications where module boundaries are informal.
+The template defaults to schema-per-module within a single SQL Server database. For stronger isolation, give each module its own database (change the module's connection string); this adds operational complexity but keeps the same repository/UnitOfWork pattern.

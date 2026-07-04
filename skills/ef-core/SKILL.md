@@ -1,21 +1,25 @@
 ---
 name: ef-core
 description: >
-  Entity Framework Core patterns for .NET 10. Covers DbContext configuration,
-  migrations workflow, interceptors, compiled queries, ExecuteUpdateAsync,
-  ExecuteDeleteAsync, value converters, and query optimization.
-  Load this skill when working with databases, writing queries, managing schema
-  changes, or when the user mentions "EF Core", "Entity Framework", "DbContext",
-  "migration", "LINQ query", "database", "SQL", "N+1", "Include", "split query",
-  "value converter", "interceptor", or "compiled query".
+  Entity Framework Core patterns for .NET 10 — the SIMPLER FALLBACK data-access
+  path (non-AOT, thin CRUD domains), NOT the kit's reference stack (which uses
+  ADO.NET + stored procedures; see architecture-advisor). Covers DbContext
+  configuration, migrations workflow, interceptors, compiled queries,
+  ExecuteUpdateAsync, ExecuteDeleteAsync, value converters, and query optimization.
+  Load this skill on the fallback path, when working in an existing EF Core codebase,
+  or when the user mentions "EF Core", "Entity Framework", "DbContext", "migration",
+  "LINQ query", "N+1", "Include", "split query", "value converter", "interceptor",
+  or "compiled query".
 ---
 
 # EF Core (.NET 10)
 
+> **This is the simpler fallback path, not the kit's reference stack.** The reference stack uses **ADO.NET + stored procedures** (fully Native-AOT-compatible) — see the `architecture-advisor` skill and ADR-003. EF Core relies on runtime reflection for model building and query translation, so it is **not AOT-publishable**. Use it only when Native AOT is not required and the domain is thin (short-lived MVP, CRUD-only). For any new or AOT-targeted service, follow `architecture-advisor` instead.
+
 ## Core Principles
 
-1. **EF Core is the default ORM** — Use it unless you have a specific reason not to (extreme perf, legacy DB without FK constraints). See ADR-003.
-2. **DbContext is a unit of work** — Don't wrap it in another UoW abstraction. EF Core already implements Unit of Work and Repository patterns internally.
+1. **EF Core is the fallback ORM, not the default** — Reach for it only on the non-AOT fallback path (thin CRUD, short-lived MVP). The reference stack uses ADO.NET + stored procedures. See ADR-003 and `architecture-advisor`.
+2. **DbContext is a unit of work** — On this fallback path, don't wrap it in another UoW abstraction. EF Core already implements Unit of Work and Repository patterns internally. (The reference stack is different: it deliberately uses repository interfaces in the Domain + a scoped `UnitOfWork` over ADO.NET.)
 3. **Queries should be projections** — Use `.Select()` to project into DTOs instead of loading full entities. This avoids over-fetching and N+1 issues.
 4. **Migrations are code** — Treat them like any other source code. Review them, test them, never auto-apply in production.
 
@@ -228,7 +232,9 @@ var allOrders = await db.Orders.IgnoreQueryFilters().ToListAsync(ct);
 
 ## Anti-patterns
 
-### Don't Wrap DbContext in a Repository
+### Don't Wrap DbContext in a Repository (EF Core Fallback Path)
+
+> This applies to EF Core specifically: `DbContext`/`DbSet<T>` are already a Unit of Work + Repository, so wrapping them adds indirection. It does **not** contradict the reference stack, which uses repository interfaces over **ADO.NET** (there is no `DbContext` there).
 
 ```csharp
 // BAD — unnecessary abstraction that limits EF Core's power

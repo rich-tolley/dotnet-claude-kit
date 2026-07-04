@@ -4,23 +4,33 @@
 
 ## Project Context
 
-This is a .NET 10 Blazor application using [Server / WebAssembly / Auto] interactive render mode. Components are organized by feature with shared UI components in a common library. The app uses [SSR with enhanced navigation / full interactivity / a mix of static and interactive pages].
+This is a .NET 10 Blazor Server application. It follows the kit's reference architecture — **Clean Architecture (four layers) + tactical DDD + CQRS via source-generated Mediator + Result pattern + ADO.NET/stored procedures + transactional outbox** (run the `architecture-advisor` skill for the rationale). Components are organized by feature; shared UI lives in a common folder. The interactive render host is the **one place `PublishAot` does not apply** — Blazor Server's SignalR circuit host is not Native-AOT-published. Everything behind the UI (Domain / Application / Infrastructure) still follows the reference stack in full: ADO.NET repositories, source-generated Mediator, Result pattern, and handwritten in-memory-fake tests.
 
 ## Tech Stack
 
-- **.NET 10** / C# 14
-- **Blazor** — [Server / WebAssembly / Auto] interactive render mode
+- **.NET 10** / C# 14 (`LangVersion=preview`)
+- **Blazor Server** — interactive server-side rendering over SignalR (the non-AOT UI archetype). `IsAotCompatible`/`IsTrimmable` still apply to Domain/Application/Infrastructure.
 - **ASP.NET Core** — hosting, authentication, middleware
-- **Entity Framework Core** — default ORM with PostgreSQL/SQL Server
-- **ASP.NET Core Identity** — authentication and user management
-- **Serilog** — structured logging
-- **xUnit v3** + **bUnit** — component and integration testing
+- **Source-generated `Mediator`** (martinothamar) — components dispatch commands/queries; handlers live in Application. Analyzer in the **web (composition-root) project only**.
+- **ADO.NET + stored procedures** (`Microsoft.Data.SqlClient`) — repository interfaces in Domain, implementations in Infrastructure, scoped `UnitOfWork`
+- **Result pattern** — `Result<T>` / `Error(Code, Message)`; map errors to UI state and error boundaries
+- **Entra ID / ASP.NET Core Identity** — authentication and user management
+- **Serilog** — configured in code
+- **xUnit v3** + **bUnit** + **`WebApplicationFactory`** + handwritten in-memory fakes — component and integration testing (no Testcontainers, no EF in-memory provider)
 
 ## Architecture
 
+Layer projects; dependencies point inward (`Domain ← Application ← Infrastructure ← Web`). The Blazor web project is the composition root and render host.
+
 ```
 src/
-  [ProjectName]/
+  [ProjectName].Domain/         # Aggregates, value objects, repository INTERFACES. No packages.
+  [ProjectName].Application/    # Commands/queries + handlers by feature. References Domain.
+    Orders/
+      Commands/CreateOrder.cs
+      Queries/GetOrders.cs
+  [ProjectName].Infrastructure/ # ADO.NET repos, UnitOfWork, outbox. References Application.
+  [ProjectName].Web/            # Blazor Server host — components, DI, JsonSerializerContext.
     Components/
       Layout/
         MainLayout.razor
@@ -34,31 +44,12 @@ src/
       _Imports.razor
       App.razor
       Routes.razor
-    Services/
-      [Feature]/
-        [Feature]Service.cs
-        I[Feature]Service.cs
-    Models/
-      [Entity].cs
-    Data/
-      AppDbContext.cs
-      Configurations/
-        [Entity]Configuration.cs
     Program.cs
-  [ProjectName].Client/                 # Only for WebAssembly/Auto mode
-    Pages/
-      [InteractivePage].razor
-    Services/
-      [ClientService].cs
-    _Imports.razor
 tests/
   [ProjectName].Tests/
-    Components/
-      [Component]Tests.cs
-    Services/
-      [Service]Tests.cs
-    Fixtures/
-      TestContext.cs
+    Components/[Component]Tests.cs   # bUnit
+    Handlers/[Operation]Tests.cs     # Application handlers over fakes
+    Fakes/                           # InMemory repo, FakeUnitOfWork, FakeOutboxRepository
 ```
 
 ### Component Organization
@@ -72,30 +63,36 @@ Choose render modes at the component level, not globally, for maximum flexibilit
 ```razor
 @* Static SSR by default — opt in to interactivity per component *@
 @rendermode InteractiveServer
-
-@* Or for Auto mode (Server first, then WASM after download) *@
-@rendermode InteractiveAuto
 ```
 
-### Service Pattern
+### Dispatch Pattern
 
-Services encapsulate business logic and data access. Components inject services, never DbContext directly:
+Components dispatch commands/queries through `IMediator`; handlers in the Application layer orchestrate aggregates and call ADO.NET repositories. Components never touch data access directly:
+
+```razor
+@inject IMediator Mediator
+
+@code {
+    private IReadOnlyList<OrderSummary> _orders = [];
+
+    protected override async Task OnInitializedAsync()
+    {
+        var result = await Mediator.Send(new GetOrdersQuery());
+        if (result.IsSuccess) _orders = result.Value;
+    }
+}
+```
 
 ```csharp
-public interface IOrderService
-{
-    Task<Result<List<OrderSummary>>> GetOrdersAsync(CancellationToken ct = default);
-    Task<Result<OrderDetail>> GetOrderByIdAsync(int id, CancellationToken ct = default);
-}
+// Application/Orders/Queries/GetOrders.cs
+public sealed record GetOrdersQuery : IQuery<Result<IReadOnlyList<OrderSummary>>>;
 
-internal class OrderService(AppDbContext db, TimeProvider time) : IOrderService
+internal sealed class GetOrdersQueryHandler(IOrderReadRepository repo)
+    : IQueryHandler<GetOrdersQuery, Result<IReadOnlyList<OrderSummary>>>
 {
-    public async Task<Result<List<OrderSummary>>> GetOrdersAsync(CancellationToken ct = default)
+    public async ValueTask<Result<IReadOnlyList<OrderSummary>>> Handle(GetOrdersQuery query, CancellationToken ct)
     {
-        var orders = await db.Orders
-            .Select(o => new OrderSummary(o.Id, o.CustomerName, o.Total))
-            .ToListAsync(ct);
-        return Result.Success(orders);
+        // ADO.NET stored procedure → return DTOs, never load aggregates for reads
     }
 }
 ```
@@ -114,7 +111,7 @@ internal class OrderService(AppDbContext db, TimeProvider time) : IOrderService
 ### Razor Component Conventions
 
 - Place `@code` blocks at the bottom of `.razor` files
-- Keep `@code` blocks small — extract logic to services or code-behind (`.razor.cs`) when they exceed ~30 lines
+- Keep `@code` blocks small — dispatch to Mediator; extract logic to code-behind (`.razor.cs`) when it exceeds ~30 lines
 - Use `@inject` at the top of the file, one per line
 - Prefer `EventCallback<T>` over `Action<T>` for component events
 
@@ -123,14 +120,16 @@ internal class OrderService(AppDbContext db, TimeProvider time) : IOrderService
 Load these dotnet-claude-kit skills for context:
 
 - `modern-csharp` — C# 14 language features and idioms
-- `architecture-advisor` — Architecture guidance for structuring the backend
-- `authentication` — ASP.NET Core Identity, cookie auth, authorization policies
-- `error-handling` — Result pattern, error boundaries, ProblemDetails for API endpoints
-- `testing` — xUnit v3, bUnit component testing, WebApplicationFactory
+- `architecture-advisor` — Prescribes the reference stack behind the render host
+- `clean-architecture` — Four-layer structure and dependency rules
+- `ddd` — Aggregates, value objects, domain events
+- `messaging` — Source-generated Mediator, transactional outbox
+- `error-handling` — Result pattern, error boundaries
+- `authentication` — Entra ID / ASP.NET Core Identity, authorization policies
+- `testing` — xUnit v3, bUnit component testing, WebApplicationFactory, in-memory fakes
 - `configuration` — Options pattern, secrets management
 - `dependency-injection` — Service registration, scoped vs transient lifetimes
-- `ef-core` — DbContext patterns, query optimization, migrations
-- `logging` — Serilog, OpenTelemetry
+- `serilog` / `opentelemetry` — Structured logging and telemetry
 - `workflow-mastery` — Parallel worktrees, verification loops, subagent patterns, context discipline
 - `instinct-system` — Capture corrections, instincts, and discoveries as persistent learning
 - `wrap-up` — Structured session handoff to `.claude/handoff.md`
@@ -143,7 +142,7 @@ Use `cwm-roslyn-navigator` tools to minimize token consumption:
 
 - **Before modifying a type** — Use `find_symbol` to locate it, `get_public_api` to understand its surface
 - **Before adding a reference** — Use `find_references` to understand existing usage
-- **To understand architecture** — Use `get_project_graph` to see project dependencies
+- **To understand architecture** — Use `get_project_graph` to see project dependencies and verify the inward dependency direction
 - **To find implementations** — Use `find_implementations` instead of grep for interface/abstract class implementations
 - **To check for errors** — Use `get_diagnostics` after changes
 
@@ -154,10 +153,10 @@ Use `cwm-roslyn-navigator` tools to minimize token consumption:
 dotnet build
 
 # Run (development with hot reload)
-dotnet watch --project src/[ProjectName]
+dotnet watch --project src/[ProjectName].Web
 
 # Run without hot reload
-dotnet run --project src/[ProjectName]
+dotnet run --project src/[ProjectName].Web
 
 # Run tests
 dotnet test
@@ -165,15 +164,11 @@ dotnet test
 # Run bUnit tests only
 dotnet test --filter "Category=Component"
 
-# Add EF migration
-dotnet ef migrations add [Name] --project src/[ProjectName]
-
-# Apply migrations
-dotnet ef database update --project src/[ProjectName]
-
 # Format check
 dotnet format --verify-no-changes
 ```
+
+> Schema changes are versioned SQL migration scripts (stored procedures + tables), applied by your migration runner — there is no `dotnet ef` step on this stack.
 
 ## Workflow
 
@@ -188,19 +183,21 @@ dotnet format --verify-no-changes
 
 Do NOT generate code that:
 
+- Uses MediatR or reflection-based mediation — use source-generated `Mediator` (analyzer in the web project only)
+- Uses EF Core or Dapper for data access — use ADO.NET calling stored procedures behind repository interfaces in Domain, with a scoped `UnitOfWork`; EF Core's AOT story is incomplete and Dapper maps by reflection
+- Injects data access (`DbContext`, repositories) into components directly — dispatch through `IMediator`; the render host is the UI layer, not the data layer
+- Throws exceptions for expected failures — return a `Result<T>` and render error state / an `ErrorBoundary`
+- Dual-writes state and integration events — write the event to the outbox in the same SQL transaction; a background processor publishes afterwards
 - **Uses `DateTime.Now`** — Use `TimeProvider` injection instead
 - **Creates `new HttpClient()`** — Use `IHttpClientFactory` or typed HTTP clients
 - **Uses `async void`** — Always return `Task`; the sole exception is component lifecycle event handlers where the framework requires `async void`
 - **Blocks with `.Result` or `.Wait()`** — Await instead
-- **Injects `DbContext` into components directly** — Use a service layer; DbContext lifetime doesn't align with component lifetime
 - **Uses `JSRuntime` for things CSS or Blazor can do natively** — Prefer CSS classes, `@bind`, `NavigationManager`, `FocusAsync()` over JS interop
-- **Mixes render modes without understanding the boundary** — Interactive Server and WASM components cannot share state via DI; data must cross the boundary via parameters, API calls, or persistent storage
 - **Puts heavy logic in `OnInitializedAsync`** — Long-running operations block rendering; use streaming rendering with `[StreamRendering]` or load data progressively
 - **Uses `StateHasChanged()` excessively** — The framework calls it automatically after event handlers and lifecycle methods; manual calls indicate a design problem
 - **Stores large data in component state** — Use `PersistentComponentState` for prerendering or a dedicated state container service
 - **Returns domain entities to the UI** — Always map to view models or DTOs
 - **Uses `[CascadingParameter]` as a general state management solution** — Cascading values cause re-renders of the entire subtree; prefer scoped DI services
-- **Creates repository abstractions over EF Core** — Use DbContext directly in services
-- **Uses in-memory database for tests** — Use Testcontainers for integration tests, bUnit for component tests
-- **Catches bare `Exception`** — Catch specific types; use `ErrorBoundary` components for UI-level error handling
+- **Uses an in-memory database or Testcontainers for tests** — Use bUnit for components and `WebApplicationFactory` over handwritten in-memory fakes; test hosted services / health checks directly
+- **Catches bare `Exception`** — Use `ErrorBoundary` components for UI-level error handling and a single boundary handler for the genuinely unexpected
 - **Uses string interpolation in log messages** — Use structured logging templates

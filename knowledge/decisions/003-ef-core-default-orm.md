@@ -2,140 +2,84 @@
 
 ## Status
 
-Accepted
+Superseded by [ADR-005: Single Reference Architecture (AOT Clean + DDD + CQRS)](005-multi-architecture.md)
+
+> **Note:** This ADR originally made EF Core (used via `DbContext` directly, with no repository abstraction) the default data-access strategy. The kit's reference stack now targets **Native AOT**, and EF Core's AOT support is incomplete. The default data-access strategy is now **ADO.NET + stored procedures via `Microsoft.Data.SqlClient`, with repository *interfaces* in the Domain and a scoped `UnitOfWork`**. EF Core (and Dapper) are retained only as the **non-AOT fallback path**. This ADR is kept as a historical record.
 
 ## Context
 
-Every data-driven .NET application needs a data access strategy. The .NET ecosystem offers several approaches:
+Every data-driven .NET application needs a data-access strategy. The .NET ecosystem offers several approaches:
 
-- **Entity Framework Core (EF Core):** Microsoft's first-party ORM. LINQ-to-SQL translation, change tracking, migrations, interceptors, compiled queries, and deep ASP.NET Core integration.
-- **Dapper:** Micro-ORM that maps raw SQL results to objects. Minimal abstraction, maximum control. No change tracking, no migrations, no LINQ translation.
-- **Raw ADO.NET:** Direct `SqlCommand`/`DbCommand` usage. Lowest level, highest control, most boilerplate.
-- **Marten:** Document database abstraction over PostgreSQL's JSONB. Event sourcing support built in.
-- **RepoDB:** Hybrid ORM between Dapper and EF Core.
+- **ADO.NET (`Microsoft.Data.SqlClient`):** Direct `SqlCommand`/`SqlDataReader`. Zero reflection, fully Native-AOT-compatible, maximum control. More boilerplate, mapped by hand.
+- **Entity Framework Core:** Microsoft's first-party ORM. LINQ-to-SQL translation, change tracking, migrations. Rich, productive — but relies on runtime model building and query translation that are not yet fully AOT-safe.
+- **Dapper:** Micro-ORM that maps raw SQL results to objects **by reflection** — incompatible with trimming/AOT guarantees.
+- **Marten / RepoDB:** Document and hybrid ORMs; same reflection concerns under AOT.
 
-### Evaluation Criteria
+### Evaluation Criteria (revised for the AOT reference stack)
 
-1. **Productivity.** How quickly can a developer add CRUD operations, relationships, and queries?
-2. **Performance.** What is the query execution overhead? Can hot paths be optimized?
-3. **Migrations.** How are schema changes managed across environments?
-4. **LINQ support.** Can queries be composed and tested without writing raw SQL?
-5. **AI-assisted development.** How well can Claude Code generate correct data access code?
-6. **Ecosystem integration.** How well does it integrate with ASP.NET Core, Aspire, and the broader .NET ecosystem?
+1. **Native-AOT compatibility.** Does the approach work with `PublishAot=true` and zero runtime reflection?
+2. **Performance and cold start.** Startup cost and per-query overhead under scale-to-zero hosting.
+3. **Control over SQL.** Predictable, reviewable database access.
+4. **Testability.** Can data access be faked in-process without a real database?
+5. **Productivity.** Cost of adding CRUD and queries.
 
 ### Observations
 
-- **EF Core** covers 80-90% of data access needs with excellent productivity. LINQ queries are composable, refactorable, and type-safe. Migrations handle schema evolution. Interceptors enable cross-cutting concerns (audit trails, soft deletes). EF Core 10 adds improved query translation and JSON column support.
-- **Dapper** excels for complex reporting queries, bulk operations, and performance-critical paths where EF Core's LINQ translation is suboptimal or generates inefficient SQL.
-- **The Repository Pattern over EF Core is an anti-pattern.** `DbContext` is already a Unit of Work. `DbSet<T>` is already a Repository. Wrapping them adds indirection without value in most applications. This is a deliberate, opinionated stance.
+- **ADO.NET + stored procedures** is the only approach on this list that is fully AOT-safe today. Every query and command calls a stored procedure named `{Entity}_{Verb}` with `CommandType.StoredProcedure`; rows map by column index in an aggregate's `Rehydrate(...)`. It costs more boilerplate but removes all reflection and keeps SQL out of C#.
+- **EF Core** remains the most productive option for non-AOT applications, but its AOT support is incomplete (model building, query pipeline, and migrations lean on reflection and IL that the trimmer cannot fully preserve).
+- **Dapper** maps by reflection and so cannot be part of the AOT reference stack.
 
 ## Decision
 
-**EF Core is the default ORM in dotnet-claude-kit. Use `DbContext` directly in feature handlers without a repository abstraction layer.**
+**The default data-access strategy is ADO.NET + stored procedures via `Microsoft.Data.SqlClient`.**
+
+- Repository **interfaces live in the Domain** (`IProductRepository`); implementations live in Infrastructure. This is a required part of the reference stack, not an anti-pattern — it keeps the Domain package-free and lets the AOT-published API depend only on abstractions.
+- A **scoped `UnitOfWork`** owns the `SqlConnection`/`SqlTransaction`. Command repositories share it so the aggregate write and the outbox row commit atomically.
+- **Query handlers** open a read-only connection via a `ConnectionFactory` and return DTOs — they never load aggregates.
 
 ### Default usage pattern
 
 ```csharp
-public sealed class CreateOrderHandler(AppDbContext db)
+// Infrastructure — stored procedure call, column-index mapping
+public sealed class ProductRepository(IUnitOfWork uow) : IProductRepository
 {
-    public async Task<Result<Guid>> HandleAsync(
-        CreateOrderRequest request, CancellationToken ct)
+    public async Task<Product?> GetByIdAsync(ProductId id, CancellationToken ct)
     {
-        var order = new Order
-        {
-            CustomerId = request.CustomerId,
-            Items = request.Items.Select(i => new OrderItem
-            {
-                ProductId = i.ProductId,
-                Quantity = i.Quantity,
-                UnitPrice = i.UnitPrice
-            }).ToList()
-        };
+        await using var cmd = uow.CreateCommand("dbo.Product_GetById");
+        cmd.CommandType = CommandType.StoredProcedure;
+        cmd.Parameters.AddWithValue("@Id", id.Value);
 
-        db.Orders.Add(order);
-        await db.SaveChangesAsync(ct);
-
-        return Result.Success(order.Id);
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        return await reader.ReadAsync(ct)
+            ? Product.Rehydrate(
+                new ProductId(reader.GetGuid(0)),
+                reader.GetString(1),
+                reader.GetString(2))
+            : null;
     }
 }
 ```
 
-### When to escape to raw SQL / Dapper
+### Fallback: EF Core / Dapper (non-AOT only)
 
-EF Core is the default, not an absolute rule. Escape to raw SQL or Dapper when:
-
-| Scenario | Recommended Approach |
-|---|---|
-| Complex reporting queries with CTEs, window functions, pivots | Dapper or `FromSqlRaw` |
-| Bulk insert/update of 10,000+ rows | `ExecuteUpdate`/`ExecuteDelete`, EF Core bulk extensions, or raw SQL |
-| Read model for CQRS query side | Dapper for maximum query control |
-| Performance-critical hot path (sub-millisecond) | Dapper or compiled EF Core queries |
-| Legacy stored procedures that cannot be rewritten | Dapper or `FromSqlRaw` |
-| Full-text search with database-specific syntax | Raw SQL via `FromSqlRaw` |
-
-### How to use Dapper alongside EF Core
-
-```csharp
-// Register the shared connection
-builder.Services.AddScoped<IDbConnection>(sp =>
-{
-    var db = sp.GetRequiredService<AppDbContext>();
-    return db.Database.GetDbConnection();
-});
-
-// Use Dapper for complex read queries
-public sealed class GetOrderReportHandler(IDbConnection connection)
-{
-    public async Task<IReadOnlyList<OrderReportRow>> HandleAsync(
-        DateOnly from, DateOnly to, CancellationToken ct)
-    {
-        const string sql = """
-            SELECT o.Id, o.CreatedAt, c.Name AS CustomerName,
-                   SUM(oi.Quantity * oi.UnitPrice) AS Total
-            FROM Orders o
-            JOIN Customers c ON c.Id = o.CustomerId
-            JOIN OrderItems oi ON oi.OrderId = o.Id
-            WHERE o.CreatedAt BETWEEN @From AND @To
-            GROUP BY o.Id, o.CreatedAt, c.Name
-            ORDER BY Total DESC
-            """;
-
-        var results = await connection.QueryAsync<OrderReportRow>(
-            sql, new { From = from, To = to });
-        return results.AsList();
-    }
-}
-```
-
-### EF Core conventions enforced by dotnet-claude-kit
-
-1. **No repository pattern.** Use `DbContext` directly. `DbSet<T>` IS the repository.
-2. **`AsNoTracking()` for read-only queries.** Or better: project to DTOs with `Select()`.
-3. **Always pass `CancellationToken`.** Every async EF Core call accepts `ct`.
-4. **Configure entities via `IEntityTypeConfiguration<T>`.** Keep `OnModelCreating` clean.
-5. **Use `TimeProvider` for audit timestamps.** Not `DateTime.Now` or `DateTime.UtcNow`.
-6. **Global query filters for soft deletes and multi-tenancy.** Configure once, apply everywhere.
-7. **Interceptors for cross-cutting concerns.** Audit trails, publishing domain events on `SaveChanges`, etc.
+When the service does **not** require Native AOT and the domain is thin (short-lived MVP, CRUD-only), EF Core used via `DbContext` directly is a legitimate fallback — see the `ef-core` skill and ADR-005. Dapper is acceptable there for read-heavy reporting queries. Neither is part of the AOT reference stack.
 
 ## Consequences
 
 ### Positive
 
-- **Maximum productivity.** LINQ queries, migrations, and change tracking handle the vast majority of data access needs with minimal code.
-- **Type-safe queries.** Compile-time checking of LINQ queries catches errors before runtime. Refactoring entity properties automatically updates queries.
-- **Migration management.** EF Core migrations provide a structured, version-controlled approach to schema evolution that raw SQL scripts cannot match for productivity.
-- **AI-assisted development.** Claude Code generates highly accurate EF Core LINQ queries because the patterns are well-documented and type-safe. Raw SQL generation is more error-prone.
-- **Ecosystem integration.** EF Core integrates with Aspire, health checks, OpenTelemetry, and the ASP.NET Core DI container out of the box.
+- Fully Native-AOT-compatible: no runtime reflection in the data layer.
+- Predictable, reviewable SQL held in stored procedures; sub-millisecond query overhead and fast cold start.
+- Domain-owned repository interfaces make command/query handlers trivial to fake in-process (see the testing rules).
 
 ### Negative
 
-- **Performance ceiling.** EF Core adds overhead compared to raw SQL/Dapper. For the top 1% of performance-critical queries, this matters.
-- **LINQ translation gaps.** Some SQL constructs do not have LINQ equivalents or produce suboptimal SQL. The developer must know when to escape to raw SQL.
-- **Abstraction leaks.** Change tracking, lazy loading (if enabled), and identity resolution can cause subtle bugs if the developer does not understand EF Core internals.
-- **No repository abstraction means direct EF Core coupling.** Feature handlers directly depend on `AppDbContext`. If you ever need to swap ORMs (rare in practice), every handler must change.
+- More boilerplate than an ORM: hand-written mapping and stored procedures per operation.
+- Schema evolution is managed via SQL scripts rather than ORM migrations.
+- Teams accustomed to LINQ face a learning curve.
 
 ### Mitigations
 
-- The `ef-core` skill documents when and how to escape to raw SQL/Dapper.
-- The `common-antipatterns.md` knowledge document warns about common EF Core mistakes (tracking in read queries, N+1 queries, missing `AsNoTracking`).
-- The `ef-core-specialist` agent detects performance issues and recommends query optimization strategies, including when to drop to Dapper.
+- The reference-stack skills (`architecture-advisor`, `clean-architecture`, `ddd`) show the repository/`UnitOfWork`/`Rehydrate` patterns end-to-end.
+- `common-antipatterns.md` documents the reflection traps that rule EF Core/Dapper out of the AOT path, and the correct ADO.NET/stored-proc guidance.
+- The `ef-core` skill remains available for the non-AOT fallback path.

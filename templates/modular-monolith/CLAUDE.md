@@ -4,147 +4,125 @@
 
 ## Project Context
 
-This is a .NET 10 modular monolith with each module using its own internal architecture (VSA, Clean Architecture, or DDD — run the `architecture-advisor` skill per module if needed). The application is composed of independent modules that run in a single deployable unit (the Host) but maintain strict boundaries — each module owns its features, data, and domain logic. Modules communicate through integration events, never by direct cross-module method calls or shared database tables.
+This is a .NET 10 modular monolith. Each module internally follows the kit's reference architecture — **Native-AOT Clean Architecture + tactical DDD + CQRS via source-generated Mediator + Result pattern + ADO.NET/stored procedures + transactional outbox** (run the `architecture-advisor` skill for the rationale). The application is composed of independent modules that run in a single deployable Host but maintain strict boundaries — each module owns its features, data, and domain logic. Modules communicate only through integration events and shared contracts, never by direct cross-module method calls or shared database tables.
 
 ## Tech Stack
 
-- **.NET 10** / C# 14
-- **ASP.NET Core Minimal APIs** — `IEndpointGroup` per feature with `app.MapEndpoints()` auto-discovery, one endpoint group per feature per module
-- **Entity Framework Core** — one DbContext per module, PostgreSQL/SQL Server
-- **Wolverine** (or MassTransit) — inter-module messaging via integration events, transactional outbox
-- **Mediator** (source-generated, MIT) or Wolverine or raw handlers — intra-module command/query dispatch
-- **FluentValidation** — request validation
-- **Serilog** — structured logging
-- **xUnit v3** + **Testcontainers** — testing
+- **.NET 10** / C# 14 (`LangVersion=preview`)
+- **Native AOT** — `PublishAot=true` on the Host, `WebApplication.CreateSlimBuilder(args)`, `IsAotCompatible`/`IsTrimmable` on every project. Zero runtime reflection.
+- **ASP.NET Core Minimal APIs** — explicit `IEndpointRegistrar` per feature, registered in DI and looped in the Host's `Program.cs` (no assembly scanning)
+- **Source-generated `Mediator`** (martinothamar) — intra-module command/query dispatch. Analyzer in the **Host project only**.
+- **ADO.NET + stored procedures** (`Microsoft.Data.SqlClient`) — repository interfaces in each module's Domain, implementations in its Infrastructure, scoped `UnitOfWork` per module
+- **Result pattern** — `Result<T>` / `Error(Code, Message)` mapped to HTTP status at the endpoint
+- **Transactional outbox + CDC** — cross-module integration events written in the same transaction as the domain change, published by a `BackgroundService`
+- **Source-generated JSON** — `JsonSerializerContext` per boundary
+- **Serilog** — configured in code
+- **xUnit v3** + **`WebApplicationFactory`** + handwritten in-memory fakes — testing (no Testcontainers, no EF in-memory provider)
 
 ## Architecture
 
+Each module is internally layered (`Domain ← Application ← Infrastructure`); the Host is the single composition root and AOT-published.
+
 ```
 src/
-  [ProjectName].Host/                    # Startup host — wires all modules together
-    Program.cs                           # Service registration, middleware, module mapping
+  [ProjectName].Host/                    # Composition root — wires all modules, AOT-published
+    Program.cs                           # DI registration, middleware, IEndpointRegistrar loop
     appsettings.json
 
-  [ProjectName].Shared/                  # Shared kernel (thin!)
+  [ProjectName].Shared/                  # Shared kernel (thin!) — contracts only
     Contracts/
       Events/                            # Integration event records (pure data)
     Common/
-      Result.cs                          # Result pattern
-      Behaviors/                         # Mediator pipeline behaviors
-      Extensions/                        # Shared extension methods
+      Result.cs                          # Result pattern primitives
+      Abstractions/                      # IEndpointRegistrar, cross-cutting interfaces
 
   Modules/
     [Module]/                            # e.g., Orders, Catalog, Identity
-      [ProjectName].Modules.[Module]/
-        Features/
-          [Feature]/
-            [Operation].cs               # Command/Query + Handler + Response
-        Persistence/
-          [Module]DbContext.cs            # Module-scoped DbContext
-          Configurations/                # EF entity configurations
-          Migrations/                    # Module-scoped migrations
-        Consumers/                       # Wolverine/MassTransit event consumers
-        [Module]Module.cs                # IServiceCollection + IEndpointRouteBuilder extensions
+      [ProjectName].Modules.[Module].Domain/          # Aggregates, VOs, repo INTERFACES (no packages)
+      [ProjectName].Modules.[Module].Application/      # Commands/queries by feature, references Domain
+        Products/
+          Commands/CreateProduct.cs
+          Queries/GetProduct.cs
+      [ProjectName].Modules.[Module].Infrastructure/   # ADO.NET repos, UnitOfWork, outbox, endpoints
+        [Module]Module.cs                # Registration extension + IEndpointRegistrar groups
 
 tests/
   Modules/
     [ProjectName].Modules.[Module].Tests/
-      Features/
-        [Feature]/
-          [Operation]Tests.cs
-      Fixtures/
-        [Module]Fixture.cs               # WebApplicationFactory scoped to module
-  [ProjectName].Integration.Tests/       # Cross-module integration tests
-    Fixtures/
-      AppFixture.cs                      # Full application fixture with Testcontainers
+      Endpoints/[Feature]/[Operation]Tests.cs
+      Fakes/                             # InMemory repo, FakeUnitOfWork, FakeOutboxRepository
+  [ProjectName].Integration.Tests/       # Cross-module integration tests over fakes
+    Infrastructure/                      # Hosted services / DI graph tested directly
 ```
 
 ### Module Structure Convention
 
-Each module is a standalone class library that exposes a single registration extension:
+Each module exposes a single registration extension and registers its endpoint groups explicitly (no scanning):
 
 ```csharp
-// Modules/Orders/[ProjectName].Modules.Orders/OrdersModule.cs
+// Modules/Orders/[ProjectName].Modules.Orders.Infrastructure/OrdersModule.cs
 public static class OrdersModule
 {
     public static IServiceCollection AddOrdersModule(this IServiceCollection services, IConfiguration config)
     {
-        services.AddDbContext<OrdersDbContext>(options =>
-            options.UseNpgsql(config.GetConnectionString("OrdersDb")));
-
-        services.AddMediator(); // source-generated, registers handlers from this assembly
-        services.AddValidatorsFromAssembly(typeof(OrdersModule).Assembly);
-
+        services.AddScoped<IProductRepository, ProductRepository>();       // ADO.NET impl
+        services.AddScoped<IUnitOfWork, UnitOfWork>();                     // owns SqlConnection/SqlTransaction
+        services.AddSingleton<IEndpointRegistrar, OrderEndpoints>();       // explicit registration
         return services;
     }
-
 }
 
-// Modules/Orders/Endpoints/OrderEndpoints.cs — auto-discovered via IEndpointGroup
-public sealed class OrderEndpoints : IEndpointGroup
+// Endpoints group — explicit IEndpointRegistrar, no auto-discovery
+public sealed class OrderEndpoints : IEndpointRegistrar
 {
-    public void Map(IEndpointRouteBuilder app)
+    public void Register(IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/orders").WithTags("Orders");
-        // Map order endpoints here
+        var group = app.MapGroup("/api/orders").WithTags("Orders").RequireAuthorization();
+        // Map order endpoints here, returning TypedResults union types
     }
 }
 ```
 
 ### Feature File Convention
 
-Each feature operation lives in a single file using a static class wrapper:
+Each command/query lives in a single file inside the module's Application layer:
 
 ```csharp
-public static class CreateOrder
+public sealed record CreateOrderCommand(...) : ICommand<Result<Guid>>;
+
+internal sealed class CreateOrderCommandHandler(IOrderRepository repo, IUnitOfWork uow, IOutboxRepository outbox)
+    : ICommandHandler<CreateOrderCommand, Result<Guid>>
 {
-    public record Command(...) : IRequest<Result<Response>>;
-    public record Response(...);
-    public class Validator : AbstractValidator<Command> { }
-    internal class Handler(OrdersDbContext db, IMessageBus bus, TimeProvider clock)
-        : IRequestHandler<Command, Result<Response>> { }
+    public async ValueTask<Result<Guid>> Handle(CreateOrderCommand command, CancellationToken ct)
+    {
+        // validate → create aggregate → repo.Add → outbox.Add(integration event) → uow.SaveChanges
+    }
 }
 ```
 
 ### Module Communication
 
-Modules communicate exclusively through integration events in the Shared contracts project:
+Modules communicate exclusively through integration events defined in the Shared contracts project. Events are written to the outbox in the same transaction as the domain change and published by the CDC processor — never dual-write to a broker in the handler path:
 
 ```csharp
-// Shared/Contracts/Events/OrderCreated.cs — pure data, no behavior
-public record OrderCreated(Guid OrderId, string CustomerId, decimal Total, DateTimeOffset CreatedAt);
+// Shared/Contracts/Events/OrderCreated.cs — pure data, no behaviour
+public sealed record OrderCreated(Guid OrderId, string CustomerId, decimal Total, DateTimeOffset CreatedAt);
 
-// Orders module publishes
-await bus.PublishAsync(new OrderCreated(order.Id, order.CustomerId, order.Total, clock.GetUtcNow()));
+// Orders module writes it to the outbox atomically with the aggregate
+await outbox.AddAsync(ToOutboxMessage(new OrderCreated(order.Id, ...)), ct);
+await unitOfWork.SaveChangesAsync(ct);
 
-// Notifications module consumes — convention-based handler, no interface needed
-public static class OrderCreatedHandler
+// Notifications module consumes via its own source-generated Mediator handler
+internal sealed class OrderCreatedHandler(INotificationRepository repo, IUnitOfWork uow)
+    : INotificationHandler<OrderCreated>
 {
-    public static async Task HandleAsync(
-        OrderCreated message, NotificationsDbContext db, CancellationToken ct)
-    {
-        // Handle event...
-        await db.SaveChangesAsync(ct);
-    }
+    public async ValueTask Handle(OrderCreated message, CancellationToken ct) { /* ... */ }
 }
 ```
 
 ### Database Isolation
 
-Each module owns its own DbContext targeting a separate schema (or separate database):
-
-```csharp
-public class OrdersDbContext(DbContextOptions<OrdersDbContext> options) : DbContext(options)
-{
-    public DbSet<Order> Orders => Set<Order>();
-
-    protected override void OnModelCreating(ModelBuilder modelBuilder)
-    {
-        modelBuilder.HasDefaultSchema("orders");
-        modelBuilder.ApplyConfigurationsFromAssembly(typeof(OrdersDbContext).Assembly);
-    }
-}
-```
+Each module owns its own schema and its own stored procedures (`{Module}_{Entity}_{Verb}`). Repositories call procedures via ADO.NET — never cross a schema boundary and never share tables between modules. A module's scoped `UnitOfWork` owns its `SqlConnection`/`SqlTransaction` so the aggregate write and its outbox row commit atomically.
 
 ## Coding Standards
 
@@ -155,25 +133,26 @@ public class OrdersDbContext(DbContextOptions<OrdersDbContext> options) : DbCont
 - **No regions** — Ever
 - **No comments for obvious code** — Only comment "why", never "what"
 - **Module prefix** — Namespace all module types under `[ProjectName].Modules.[Module]`
-- **Internal by default** — Module handlers, consumers, and DbContexts should be `internal` where possible; expose only the module registration extension as `public`
+- **Internal by default** — Module handlers, repositories, and endpoint groups should be `internal` where possible; expose only the module registration extension as `public`
 
 ## Skills
 
 Load these dotnet-claude-kit skills for context:
 
 - `modern-csharp` — C# 14 language features and idioms
-- `architecture-advisor` — Choose the internal architecture for each module
-- `vertical-slice` — Feature folder structure and handler patterns (if using VSA)
-- `clean-architecture` — Layered project structure with dependency inversion (if using CA)
-- `ddd` — Aggregates, value objects, domain events (if using DDD)
+- `architecture-advisor` — Prescribes the reference stack applied inside each module
+- `clean-architecture` — Four-layer structure and dependency rules per module
+- `ddd` — Aggregates, value objects, domain events, strongly-typed IDs
 - `project-structure` — Solution layout, Directory.Build.props, central package management
-- `ef-core` — DbContext patterns, query optimization, migrations (one DbContext per module)
-- `messaging` — Wolverine/MassTransit, transactional outbox, integration events between modules
+- `minimal-api` — `IEndpointRegistrar` wiring, TypedResults, OpenAPI metadata
+- `messaging` — Source-generated Mediator, transactional outbox, integration events between modules
 - `dependency-injection` — Service registration patterns, module-scoped DI
-- `error-handling` — Result pattern, ProblemDetails
-- `testing` — xUnit v3, WebApplicationFactory, Testcontainers
+- `error-handling` — Result pattern, Error factories, ProblemDetails
+- `testing` — xUnit v3, WebApplicationFactory, in-memory fakes
 - `configuration` — Options pattern, per-module configuration sections
-- `logging` — Serilog, structured logging, OpenTelemetry
+- `serilog` / `opentelemetry` — Structured logging and telemetry
+- `container-publish` — Native AOT Docker build for the Host
+- `vertical-slice` — The simpler fallback (EF Core) when a module truly does not need AOT
 - `workflow-mastery` — Parallel worktrees, verification loops, subagent patterns, context discipline
 - `instinct-system` — Capture corrections, instincts, and discoveries as persistent learning
 - `wrap-up` — Structured session handoff to `.claude/handoff.md`
@@ -206,26 +185,19 @@ dotnet test
 # Run tests for a specific module
 dotnet test tests/Modules/[ProjectName].Modules.[Module].Tests
 
-# Add EF migration for a specific module
-dotnet ef migrations add [Name] \
-  --project src/Modules/[Module]/[ProjectName].Modules.[Module] \
-  --startup-project src/[ProjectName].Host \
-  --context [Module]DbContext
-
-# Apply migrations for a specific module
-dotnet ef database update \
-  --project src/Modules/[Module]/[ProjectName].Modules.[Module] \
-  --startup-project src/[ProjectName].Host \
-  --context [Module]DbContext
+# Publish Native AOT
+dotnet publish src/[ProjectName].Host -c Release -r linux-x64
 
 # Format check
 dotnet format --verify-no-changes
 ```
 
+> Schema changes are versioned SQL migration scripts (per-module stored procedures + tables), applied by your migration runner — there is no `dotnet ef` step on this stack.
+
 ## Workflow
 
 - **Plan first** — Enter plan mode for any non-trivial task (3+ steps or architecture decisions). Iterate until the plan is solid before writing code.
-- **Verify before done** — Run `dotnet build` and `dotnet test` after changes. Use `get_diagnostics` via MCP to catch warnings. Ask: "Would a staff engineer approve this?"
+- **Verify before done** — Run `dotnet build` and `dotnet test` after changes. Use `get_diagnostics` via MCP to catch warnings, and publish AOT to catch trim/AOT warnings. Ask: "Would a staff engineer approve this?"
 - **Fix bugs autonomously** — When given a bug report, investigate and fix it without hand-holding. Check logs, errors, failing tests — then resolve them.
 - **Stop and re-plan** — If implementation goes sideways, STOP and re-plan. Don't push through a broken approach.
 - **Use subagents** — Offload research, exploration, and parallel analysis to subagents. One task per subagent for focused execution.
@@ -235,20 +207,25 @@ dotnet format --verify-no-changes
 
 Do NOT generate code that:
 
-- Defines endpoints in Program.cs — use `IEndpointGroup` per feature with `app.MapEndpoints()` auto-discovery
+- Uses MediatR or reflection-based mediation — use source-generated `Mediator` (analyzer in the Host project only); MediatR emits IL2026/IL3050 under AOT
+- Uses EF Core or Dapper on the AOT path — use ADO.NET calling stored procedures (`{Module}_{Entity}_{Verb}`); EF Core's AOT support is incomplete and Dapper maps by reflection
+- Wraps a module's data access in a generic repository over an ORM — repository interfaces in the module's Domain, ADO.NET implementations in its Infrastructure, sharing a scoped `UnitOfWork`
+- Discovers endpoints by assembly scanning (`app.MapEndpoints()`, `Assembly.GetTypes()`) — register each `IEndpointRegistrar` explicitly and loop them in Program.cs
+- Defines endpoints inline in Program.cs — each feature gets its own group implementing `IEndpointRegistrar`
+- Calls `JsonSerializer.Serialize<T>` without a source-generated context — register a `JsonSerializerContext` per boundary
+- Injects a scoped service into a `Singleton`/`BackgroundService` — inject `IServiceScopeFactory` and create a scope per unit of work
+- Dual-writes state and integration events — write the event to the outbox in the same SQL transaction; the CDC processor publishes afterwards
+- Throws exceptions for expected failures — return a `Result<T>` mapped to HTTP status
 - Uses `DateTime.Now` — use `TimeProvider` injection instead
 - Creates `new HttpClient()` — use `IHttpClientFactory`
 - Uses `async void` — always return `Task`
 - Blocks with `.Result` or `.Wait()` — await instead
 - Uses `Results.Ok()` — use `TypedResults.Ok()` for OpenAPI
 - Returns domain entities from endpoints — always map to response DTOs
-- Creates repository abstractions over EF Core — use the module's DbContext directly
-- Uses in-memory database for tests — use Testcontainers
-- Catches bare `Exception` — catch specific types, let the global handler catch the rest
+- Uses an in-memory database or Testcontainers for tests — use `WebApplicationFactory` over handwritten in-memory fakes, and test hosted services / health checks directly
+- Catches bare `Exception` — let the single `IExceptionHandler` at the boundary catch the genuinely unexpected
 - Uses string interpolation in log messages — use structured logging templates
-- References another module's DbContext or internal types — communicate via integration events only
+- References another module's types or repositories — communicate via integration events and shared contracts only
 - Shares database tables between modules — each module owns its schema
-- Calls another module's handler directly — use Wolverine or MassTransit publish/send for cross-module communication
-- Puts business logic in the Shared project — the shared kernel contains only contracts, primitives, and cross-cutting infrastructure
-- Creates a single "god" DbContext for the entire application — each module gets its own DbContext
-- Publishes events without the transactional outbox — use Wolverine's built-in outbox or MassTransit's `AddEntityFrameworkOutbox` for reliability
+- Calls another module's handler directly — publish an integration event through the outbox
+- Puts business logic in the Shared project — the shared kernel contains only contracts and primitives

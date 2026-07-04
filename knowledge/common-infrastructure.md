@@ -124,50 +124,32 @@ public sealed class GlobalExceptionHandler(
 }
 ```
 
-## IEndpointGroup + Auto-Discovery
+## IEndpointRegistrar (Explicit — No Reflection)
+
+Native AOT forbids `Assembly.GetTypes()` scanning and `Activator.CreateInstance`, so there is **no auto-discovery**. Each endpoint group implements `IEndpointRegistrar`, is registered explicitly in DI, and `Program.cs` loops the registrations in deterministic order.
 
 ```csharp
-// IEndpointGroup.cs
-public interface IEndpointGroup
+// IEndpointRegistrar.cs
+public interface IEndpointRegistrar
 {
-    void Map(IEndpointRouteBuilder app);
+    void Register(IEndpointRouteBuilder app);
 }
 
-// EndpointExtensions.cs
-public static class EndpointExtensions
+// Program.cs — explicit registration, then a loop (no scanning)
+builder.Services.AddSingleton<IEndpointRegistrar, OrderEndpoints>();
+// ...register each group explicitly...
+
+var app = builder.Build();
+
+foreach (var registrar in app.Services.GetServices<IEndpointRegistrar>())
+    registrar.Register(app);
+
+// Per-feature endpoint group — registered explicitly above
+public sealed class OrderEndpoints : IEndpointRegistrar
 {
-    public static IEndpointRouteBuilder MapEndpoints(
-        this IEndpointRouteBuilder app,
-        params Assembly[] assemblies)
+    public void Register(IEndpointRouteBuilder app)
     {
-        var targetAssemblies = assemblies.Length > 0
-            ? assemblies
-            : [Assembly.GetCallingAssembly()];
-
-        var endpointGroups = targetAssemblies
-            .SelectMany(a => a.GetTypes())
-            .Where(t => t is { IsAbstract: false, IsInterface: false }
-                && typeof(IEndpointGroup).IsAssignableFrom(t));
-
-        foreach (var type in endpointGroups)
-        {
-            var group = (IEndpointGroup)Activator.CreateInstance(type)!;
-            group.Map(app);
-        }
-
-        return app;
-    }
-}
-
-// Program.cs — one-time registration
-app.MapEndpoints();
-
-// Per-feature endpoint group — auto-discovered
-public sealed class OrderEndpoints : IEndpointGroup
-{
-    public void Map(IEndpointRouteBuilder app)
-    {
-        var group = app.MapGroup("/api/orders").WithTags("Orders");
+        var group = app.MapGroup("/api/orders").WithTags("Orders").RequireAuthorization();
         group.MapGet("/", ListOrders);
         group.MapPost("/", CreateOrder).AddEndpointFilter<ValidationFilter<CreateOrderRequest>>();
     }
@@ -216,18 +198,19 @@ Register everything in `Program.cs`:
 // Services
 builder.Services.AddProblemDetails();
 builder.Services.AddExceptionHandler<GlobalExceptionHandler>();
-builder.Services.AddValidatorsFromAssemblyContaining<Program>();
+builder.Services.AddSingleton<IValidator<CreateOrderRequest>, CreateOrderRequestValidator>();
+builder.Services.AddSingleton<IEndpointRegistrar, OrderEndpoints>();
 
-// Middleware (order matters)
+// Middleware (order matters) — service runs HTTP-only behind TLS-terminating ingress
 app.UseExceptionHandler();
-app.UseHttpsRedirection();
 
-// Endpoints
-app.MapEndpoints();
+// Endpoints — explicit loop, no assembly scanning
+foreach (var registrar in app.Services.GetServices<IEndpointRegistrar>())
+    registrar.Register(app);
 ```
 
-Required NuGet packages:
+Register validators and endpoint registrars explicitly (no `AddValidatorsFromAssemblyContaining` / assembly scanning under AOT). Required NuGet packages:
 
 ```bash
-dotnet add package FluentValidation.DependencyInjectionExtensions
+dotnet add package FluentValidation
 ```

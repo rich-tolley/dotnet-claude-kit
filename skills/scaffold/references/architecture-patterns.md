@@ -2,69 +2,74 @@
 
 Loaded by `/scaffold` Step 4. Shared shapes are stated once below; each
 architecture section then gives only its file placement map and the deltas
-from the shared shapes.
+from the shared shapes. The **default is the reference stack** (Native-AOT
+Clean Architecture + DDD + source-gen Mediator + ADO.NET/stored procedures +
+`IEndpointRegistrar`). VSA + EF Core is the explicitly-labelled simpler
+fallback — use it only when the project took the fallback path.
 
-## Shared Shapes (All Architectures)
+## Shared Shapes (Reference Stack)
 
-These shapes are identical everywhere — only file placement and the handler's
-dispatch mechanism change per architecture.
+These shapes are identical everywhere on the reference stack — only file
+placement and internal detail change per architecture.
 
-### Endpoint Group
+### Endpoint Registrar (no reflection)
 
-Auto-discovered via `IEndpointGroup`. Full OpenAPI metadata, validation filter
-on mutating endpoints, Result mapped to TypedResults, bounded pagination on
-lists:
+AOT forbids assembly scanning, so there is **no `IEndpointGroup`
+auto-discovery**. Each group implements `IEndpointRegistrar`, is registered
+explicitly in DI, and `Program.cs` loops the registrations. Endpoints stay thin
+and dispatch through the source-generated Mediator `ISender`; the OpenAPI schema
+comes from `TypedResults` union return types:
 
 ```csharp
-// {placement}/OrderEndpoints.cs — auto-discovered via IEndpointGroup
-public sealed class OrderEndpoints : IEndpointGroup
+// Api/Endpoints/ProductEndpoints.cs — registered via AddSingleton<IEndpointRegistrar, ProductEndpoints>()
+public sealed class ProductEndpoints : IEndpointRegistrar
 {
-    public void Map(IEndpointRouteBuilder app)
+    public void Register(IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/orders").WithTags("Orders");
+        var group = app.MapGroup("/api/products").WithTags("Products").RequireAuthorization();
 
-        group.MapPost("/", CreateOrderHandler)
-            .WithName("CreateOrder").WithSummary("Create a new order")
-            .Produces<CreateOrder.Response>(StatusCodes.Status201Created)
-            .ProducesValidationProblem()
-            .AddEndpointFilter<ValidationFilter<CreateOrder.Command>>();
+        group.MapPost("/", CreateProduct)
+            .WithName("CreateProduct").WithSummary("Create a new product")
+            .Produces<CreateProductResponse>(StatusCodes.Status201Created)
+            .ProducesValidationProblem().ProducesProblem(StatusCodes.Status409Conflict)
+            .AddEndpointFilter<ValidationFilter<CreateProductCommand>>();
 
-        group.MapGet("/", ListOrdersHandler)
-            .WithName("ListOrders").WithSummary("List orders with pagination")
-            .Produces<PagedList<OrderSummary>>();
+        group.MapGet("/", ListProducts)
+            .WithName("ListProducts").WithSummary("List products with pagination")
+            .Produces<PagedList<ProductSummary>>();
 
-        group.MapGet("/{id:guid}", GetOrderHandler)
-            .WithName("GetOrder")
-            .Produces<OrderDetail>().ProducesProblem(StatusCodes.Status404NotFound);
+        group.MapGet("/{id:guid}", GetProduct)
+            .WithName("GetProduct")
+            .Produces<ProductDetail>().ProducesProblem(StatusCodes.Status404NotFound);
     }
 
-    private static async Task<IResult> CreateOrderHandler(
-        CreateOrder.Command cmd, CreateOrder.Handler handler, CancellationToken ct)
+    private static async Task<IResult> CreateProduct(
+        CreateProductCommand cmd, ISender sender, CancellationToken ct)
     {
-        var result = await handler.HandleAsync(cmd, ct);
+        var result = await sender.Send(cmd, ct);
         return result.IsSuccess
-            ? TypedResults.Created($"/api/orders/{result.Value.Id}", result.Value)
+            ? TypedResults.Created($"/api/products/{result.Value.Id}", result.Value)
             : result.ToProblemDetails();
     }
 
-    private static async Task<Ok<PagedList<OrderSummary>>> ListOrdersHandler(
-        [AsParameters] PaginationQuery paging, AppDbContext db, CancellationToken ct)
+    private static async Task<Ok<PagedList<ProductSummary>>> ListProducts(
+        [AsParameters] PaginationQuery paging, ISender sender, CancellationToken ct)
     {
-        var query = db.Orders.OrderByDescending(o => o.CreatedAt);
-        var total = await query.CountAsync(ct);
-        var items = await query.Skip((paging.Page - 1) * paging.PageSize).Take(paging.PageSize)
-            .Select(o => new OrderSummary(o.Id, o.Total, o.CreatedAt)).ToListAsync(ct);
-        return TypedResults.Ok(new PagedList<OrderSummary>(items, total, paging.Page, paging.PageSize));
+        var page = await sender.Send(new ListProductsQuery(paging.Page, paging.PageSize), ct);
+        return TypedResults.Ok(page.Value);
     }
 
-    private static async Task<Results<Ok<OrderDetail>, NotFound>> GetOrderHandler(
-        Guid id, AppDbContext db, CancellationToken ct)
+    private static async Task<Results<Ok<ProductDetail>, NotFound>> GetProduct(
+        Guid id, ISender sender, CancellationToken ct)
     {
-        var order = await db.Orders.Where(o => o.Id == id)
-            .Select(o => new OrderDetail(o.Id, o.CustomerId, o.Total, o.CreatedAt)).FirstOrDefaultAsync(ct);
-        return order is not null ? TypedResults.Ok(order) : TypedResults.NotFound();
+        var result = await sender.Send(new GetProductQuery(id), ct);
+        return result.IsSuccess ? TypedResults.Ok(result.Value) : TypedResults.NotFound();
     }
 }
+
+// Program.cs — explicit loop, deterministic order, no scanning
+foreach (var registrar in app.Services.GetServices<IEndpointRegistrar>())
+    registrar.Register(app);
 
 // Common/PaginationQuery.cs — bounded pagination, shared across features
 public record PaginationQuery(int Page = 1, int PageSize = 20)
@@ -81,93 +86,103 @@ FluentValidation with meaningful rules — ranges, required fields, max lengths.
 Never an empty validator:
 
 ```csharp
-internal sealed class Validator : AbstractValidator<Command>
+internal sealed class Validator : AbstractValidator<CreateProductCommand>
 {
     public Validator()
     {
-        RuleFor(x => x.CustomerId).NotEmpty();
-        RuleFor(x => x.Items).NotEmpty();
-        RuleForEach(x => x.Items).ChildRules(item =>
-        {
-            item.RuleFor(x => x.Quantity).InclusiveBetween(1, 1000);
-            item.RuleFor(x => x.UnitPrice).GreaterThan(0);
-        });
+        RuleFor(x => x.Name).NotEmpty().MaximumLength(200);
+        RuleFor(x => x.Sku).NotEmpty().MaximumLength(50);
+        RuleFor(x => x.Price).GreaterThan(0);
     }
 }
 ```
 
-### Entity + EF Configuration
+### Aggregate + Repository (ADO.NET / stored procedures)
 
-Always pair entity + `IEntityTypeConfiguration<T>`. No data annotations on
-entities:
+Repository **interfaces live in Domain**; ADO.NET implementations live in
+Infrastructure. Every query and command calls a stored procedure named
+`{Entity}_{Verb}` (`CommandType.StoredProcedure`) — never runtime-built SQL.
+`Rehydrate(...)` maps rows by column index. Command repositories share the
+scoped `UnitOfWork` (its `SqlConnection`/`SqlTransaction`) so the aggregate write
+and its outbox row commit atomically. **No `AppDbContext`, no `db.Products` LINQ.**
 
 ```csharp
-// Domain/Entities/Product.cs — clean, no attributes
-public sealed class Product
+// Domain/Products/IProductRepository.cs — interface in Domain, no NuGet deps
+public interface IProductRepository
 {
-    public Guid Id { get; private set; }
-    public string Name { get; private set; } = string.Empty;
-    public string Sku { get; private set; } = string.Empty;
-    public decimal Price { get; private set; }
-
-    public static Product Create(string name, string sku, decimal price) =>
-        new() { Id = Guid.NewGuid(), Name = name, Sku = sku, Price = price };
+    ValueTask<bool> SkuExistsAsync(string sku, CancellationToken ct);
+    ValueTask AddAsync(Product product, CancellationToken ct);
+    ValueTask<Product?> GetByIdAsync(ProductId id, CancellationToken ct);
 }
 
-// Persistence/Configurations/ProductConfiguration.cs — all EF config here
-internal sealed class ProductConfiguration : IEntityTypeConfiguration<Product>
+// Infrastructure/Products/ProductRepository.cs — ADO.NET, shares the scoped UnitOfWork
+internal sealed class ProductRepository(IUnitOfWork uow) : IProductRepository
 {
-    public void Configure(EntityTypeBuilder<Product> builder)
+    public async ValueTask AddAsync(Product product, CancellationToken ct)
     {
-        builder.HasKey(x => x.Id);
-        builder.Property(x => x.Name).HasMaxLength(200).IsRequired();
-        builder.Property(x => x.Sku).HasMaxLength(50).IsRequired();
-        builder.HasIndex(x => x.Sku).IsUnique();
-        builder.Property(x => x.Price).HasPrecision(18, 2);
+        await using var cmd = uow.CreateCommand("dbo.Product_Insert");   // shares connection + tx
+        cmd.CommandType = CommandType.StoredProcedure;
+        cmd.Parameters.AddWithValue("@Id", product.Id.Value);
+        cmd.Parameters.AddWithValue("@Name", product.Name);
+        cmd.Parameters.AddWithValue("@Sku", product.Sku.Value);
+        cmd.Parameters.AddWithValue("@Price", product.Price);
+        await cmd.ExecuteNonQueryAsync(ct);
     }
+
+    public async ValueTask<Product?> GetByIdAsync(ProductId id, CancellationToken ct)
+    {
+        await using var cmd = uow.CreateCommand("dbo.Product_GetById");
+        cmd.CommandType = CommandType.StoredProcedure;
+        cmd.Parameters.AddWithValue("@Id", id.Value);
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        return await reader.ReadAsync(ct)
+            ? Product.Rehydrate(reader.GetGuid(0), reader.GetString(1), reader.GetString(2), reader.GetDecimal(3))
+            : null;
+    }
+    // SkuExistsAsync omitted for brevity — calls dbo.Product_SkuExists
 }
 ```
 
-After creating entity + config: `dotnet ef migrations add AddProduct`
+> **Fallback stack only (VSA + EF):** instead of a repository + stored procs,
+> pair a clean entity with an `IEntityTypeConfiguration<T>` (no data annotations
+> on the entity) and run `dotnet ef migrations add AddProduct`.
 
-### Integration Test
+### Integration Test (WebApplicationFactory over in-memory fakes)
 
-Fixture with real database via Testcontainers and proper DI replacement
-(`RemoveAll`, not fragile name matching), plus one happy-path and one
-validation-failure test per scaffolded operation:
+Swap the data-access boundary (`IProductRepository`, `IUnitOfWork`) for
+handwritten in-memory fakes that enforce the real contract — the rest of the DI
+graph, endpoints, Mediator dispatch, and JSON stay real. No Testcontainers, no
+real DB (that is the EF fallback path only). One happy-path and one failure
+test per scaffolded operation:
 
 ```csharp
-// Tests/Fixtures/ApiFixture.cs
-public sealed class ApiFixture : WebApplicationFactory<Program>, IAsyncLifetime
+// Tests/Fixtures/ApiFactory.cs
+public sealed class ApiFactory : WebApplicationFactory<Program>
 {
-    private readonly PostgreSqlContainer _postgres = new PostgreSqlBuilder().WithImage("postgres:17").Build();
-
-    protected override void ConfigureWebHost(IWebHostBuilder builder)
-    {
+    protected override void ConfigureWebHost(IWebHostBuilder builder) =>
         builder.ConfigureServices(services =>
         {
-            services.RemoveAll<DbContextOptions<AppDbContext>>();
-            services.AddDbContext<AppDbContext>(o => o.UseNpgsql(_postgres.GetConnectionString()));
+            services.RemoveAll<IProductRepository>();
+            services.RemoveAll<IUnitOfWork>();
+            services.AddSingleton<InMemoryProductRepository>();
+            services.AddSingleton<IProductRepository>(sp => sp.GetRequiredService<InMemoryProductRepository>());
+            services.AddSingleton<IUnitOfWork, FakeUnitOfWork>();
         });
-    }
-
-    public async Task InitializeAsync() { await _postgres.StartAsync(); /* apply migrations */ }
-    public new async Task DisposeAsync() { await _postgres.DisposeAsync(); await base.DisposeAsync(); }
 }
 
-// Tests/Features/Orders/CreateOrderTests.cs
-public sealed class CreateOrderTests(ApiFixture fixture) : IClassFixture<ApiFixture>
+// Tests/Products/CreateProductTests.cs
+public sealed class CreateProductTests(ApiFactory factory) : IClassFixture<ApiFactory>
 {
-    private readonly HttpClient _client = fixture.CreateClient();
+    private readonly HttpClient _client = factory.CreateClient();
 
     [Fact]
-    public async Task CreateOrder_ValidRequest_Returns201()
+    public async Task CreateProduct_ValidRequest_Returns201()
     {
         // Arrange
-        var command = new { CustomerId = "CUST-001", Items = new[] { new { ProductId = Guid.NewGuid(), Quantity = 2, UnitPrice = 29.99m } } };
+        var command = new { Name = "Widget", Sku = "SKU-1", Price = 29.99m };
 
         // Act
-        var response = await _client.PostAsJsonAsync("/api/orders", command);
+        var response = await _client.PostAsJsonAsync("/api/products", command);
 
         // Assert
         Assert.Equal(HttpStatusCode.Created, response.StatusCode);
@@ -176,15 +191,157 @@ public sealed class CreateOrderTests(ApiFixture fixture) : IClassFixture<ApiFixt
     }
 
     [Fact]
-    public async Task CreateOrder_EmptyItems_ReturnsValidationProblem()
+    public async Task CreateProduct_DuplicateSku_ReturnsConflict()
     {
-        var response = await _client.PostAsJsonAsync("/api/orders", new { CustomerId = "CUST-001", Items = Array.Empty<object>() });
-        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        var command = new { Name = "Widget", Sku = "SKU-1", Price = 29.99m };
+        await _client.PostAsJsonAsync("/api/products", command);
+        var response = await _client.PostAsJsonAsync("/api/products", command);
+        Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
     }
 }
 ```
 
-## Vertical Slice Architecture (VSA)
+Additionally scaffold the direct DI-graph / hosted-service tests (see the
+`testing` skill) — the fake-swapping factory never exercises the real
+`BackgroundService`, `IHealthCheck`, or production DI wiring.
+
+## Clean Architecture + DDD (Reference Stack — DEFAULT)
+
+### File Placement
+
+| File | Purpose |
+|------|---------|
+| `Domain/Products/Product.cs` | Aggregate root — `Create()` raises events, `Rehydrate()` reconstructs |
+| `Domain/Products/ProductId.cs`, `Sku.cs` | Strongly-typed ID + value objects (`Create() → Result<T>`) |
+| `Domain/Products/IProductRepository.cs` | Repository interface (shared shape) |
+| `Application/Products/Commands/CreateProduct.cs` | `ICommand` + handler + validator |
+| `Application/Products/Queries/GetProduct.cs` | `IQuery` + handler + DTO |
+| `Infrastructure/Products/ProductRepository.cs` | ADO.NET + stored procs (shared shape) |
+| `Api/Endpoints/ProductEndpoints.cs` | `IEndpointRegistrar` (shared shape) |
+| `Tests/Products/CreateProductTests.cs` | Integration tests over fakes (shared shape) |
+
+### Deltas
+
+- Commands/queries use **source-generated Mediator** (`Mediator.Abstractions` +
+  `Mediator.SourceGenerator`, MIT). Messages implement `ICommand<Result<T>>` /
+  `IQuery<Result<T>>`; handlers implement `ICommandHandler`/`IQueryHandler` and
+  return `ValueTask`. The generator analyzer goes in the **API project only**
+  (CS0121 otherwise).
+- Handlers depend on **repository interfaces + `IUnitOfWork`**, never a
+  `DbContext` or an `IAppDbContext` abstraction.
+- Command handlers write the integration-event payload to the outbox in the
+  same `UnitOfWork` transaction — never dual-write to a broker.
+
+```csharp
+// Application/Products/Commands/CreateProduct.cs
+public sealed record CreateProductCommand(string Name, string Sku, decimal Price)
+    : ICommand<Result<CreateProductResponse>>;
+public sealed record CreateProductResponse(Guid Id);
+
+internal sealed class CreateProductCommandHandler(
+    IProductRepository repo, IUnitOfWork uow, IOutboxRepository outbox)
+    : ICommandHandler<CreateProductCommand, Result<CreateProductResponse>>
+{
+    public async ValueTask<Result<CreateProductResponse>> Handle(CreateProductCommand cmd, CancellationToken ct)
+    {
+        if (await repo.SkuExistsAsync(cmd.Sku, ct))
+            return Error.Conflict("A product with this SKU already exists.");
+
+        var product = Product.Create(cmd.Name, cmd.Sku, cmd.Price);   // Result<Product>
+        if (product.IsFailure) return product.Error;
+
+        await repo.AddAsync(product.Value, ct);
+        await outbox.AddAsync(product.Value.DrainEvents(), ct);
+        await uow.SaveChangesAsync(ct);                                // one transaction
+        return new CreateProductResponse(product.Value.Id.Value);
+    }
+}
+```
+
+## DDD Building Blocks
+
+The aggregate root is the consistency boundary. A `static Create()` factory
+enforces invariants and raises domain events; a separate `static Rehydrate()`
+reconstructs a known-valid database row (no events, no rules). Value objects own
+their validation and return `Result<T>`.
+
+```csharp
+// Domain/Products/Product.cs — aggregate root
+public sealed class Product
+{
+    private readonly List<DomainEvent> _events = [];
+    public ProductId Id { get; }
+    public string Name { get; private set; }
+    public Sku Sku { get; }
+    public decimal Price { get; private set; }
+
+    private Product(ProductId id, string name, Sku sku, decimal price) =>
+        (Id, Name, Sku, Price) = (id, name, sku, price);
+
+    public static Result<Product> Create(string name, string sku, decimal price)
+    {
+        var skuResult = Sku.Create(sku);
+        if (skuResult.IsFailure) return skuResult.Error;
+        if (price <= 0) return Error.Validation(nameof(price), "Price must be positive.");
+
+        var product = new Product(ProductId.New(), name, skuResult.Value, price);
+        product._events.Add(new ProductCreated(product.Id, product.Sku));
+        return product;
+    }
+
+    // No events, no validation — the row was already valid when it was persisted.
+    public static Product Rehydrate(Guid id, string name, string sku, decimal price) =>
+        new(new ProductId(id), name, Sku.Rehydrate(sku), price);
+
+    public IReadOnlyList<DomainEvent> DrainEvents() { var e = _events.ToList(); _events.Clear(); return e; }
+}
+```
+
+## Modular Monolith
+
+Keep the modular concept; **each module internally uses the reference stack**
+(ADO.NET repositories, source-gen Mediator, `IEndpointRegistrar`, in-memory-fake
+tests). Cross-module communication is via integration events / shared contracts
+only — never a cross-module project reference.
+
+### File Placement
+
+| File | Purpose |
+|------|---------|
+| `Modules/{Name}/{Name}Module.cs` | DI registration (repositories, handlers, endpoints) |
+| `Modules/{Name}/Domain/*.cs` | Aggregates, value objects, repository interfaces |
+| `Modules/{Name}/Application/**` | Commands/queries via source-gen Mediator |
+| `Modules/{Name}/Infrastructure/*Repository.cs` | ADO.NET + stored procs, module-owned schema |
+| `Modules/{Name}/Endpoints/{Name}Endpoints.cs` | `IEndpointRegistrar` (shared shape) |
+| `Tests/Modules/{Name}/*Tests.cs` | Integration tests over fakes (shared shape) |
+
+### Deltas
+
+- Each module owns its schema and its own repositories; no cross-module project
+  references. Cross-module comms go through the transactional outbox +
+  integration events.
+- The module's `Add{Name}Module` registers its repositories, `IUnitOfWork`, and
+  its `IEndpointRegistrar` in DI.
+
+```csharp
+// Modules/Inventory/InventoryModule.cs — DI only, no inline endpoint wiring
+public static class InventoryModule
+{
+    public static IServiceCollection AddInventoryModule(this IServiceCollection services)
+    {
+        services.AddScoped<IUnitOfWork, InventoryUnitOfWork>();
+        services.AddScoped<IStockRepository, StockRepository>();          // ADO.NET + inventory.* procs
+        services.AddSingleton<IEndpointRegistrar, InventoryEndpoints>();
+        return services;
+    }
+}
+```
+
+## Vertical Slice Architecture (VSA) — Simpler Fallback
+
+> This is the deliberate simpler fallback (short-lived MVP, thin CRUD, no AOT
+> requirement), **not** the kit's reference stack — see `architecture-advisor`.
+> It uses EF Core `DbContext`-direct and `IEndpointGroup` auto-discovery.
 
 ### File Placement
 
@@ -192,176 +349,36 @@ public sealed class CreateOrderTests(ApiFixture fixture) : IClassFixture<ApiFixt
 |------|---------|
 | `Features/{Name}/Create{Name}.cs` | Command + handler + validator + response in one file |
 | `Features/{Name}/Get{Name}.cs` | Query + handler + response |
-| `Features/{Name}/{Name}Endpoints.cs` | Endpoint group (shared shape above) |
-| `Features/{Name}/{Name}Configuration.cs` | EF configuration (shared shape above) |
-| `Tests/Features/{Name}/Create{Name}Tests.cs` | Integration tests (shared shape above) |
+| `Features/{Name}/{Name}Endpoints.cs` | Endpoint group (`IEndpointGroup`) |
+| `Features/{Name}/{Name}Configuration.cs` | EF configuration |
+| `Tests/Features/{Name}/Create{Name}Tests.cs` | Integration tests (Testcontainers, real DB) |
 
 ### Delta: Single-File Feature
 
-Everything for one operation lives in a static wrapper class. Handler is
-plain (no Mediator) and returns `Result<T>`:
+Everything for one operation lives in a static wrapper class. Handler is plain
+(no Mediator), injects `AppDbContext`, and returns `Result<T>`:
 
 ```csharp
-// Features/Orders/CreateOrder.cs
-namespace MyApp.Features.Orders;
+// Features/Products/CreateProduct.cs
+namespace MyApp.Features.Products;
 
-public static class CreateOrder
+public static class CreateProduct
 {
-    public record Command(string CustomerId, List<ItemDto> Items);
-    public record ItemDto(Guid ProductId, int Quantity, decimal UnitPrice);
-    public record Response(Guid Id, decimal Total, DateTimeOffset CreatedAt);
+    public record Command(string Name, string Sku, decimal Price);
+    public record Response(Guid Id);
 
     internal sealed class Handler(AppDbContext db, TimeProvider clock)
     {
         public async Task<Result<Response>> HandleAsync(Command command, CancellationToken ct)
         {
-            var order = Order.Create(command.CustomerId, command.Items, clock.GetUtcNow());
-            db.Orders.Add(order);
+            var product = Product.Create(command.Name, command.Sku, command.Price);
+            db.Products.Add(product);
             await db.SaveChangesAsync(ct);
-            return Result.Success(new Response(order.Id, order.Total, order.CreatedAt));
+            return Result.Success(new Response(product.Id));
         }
     }
 
     internal sealed class Validator : AbstractValidator<Command> { /* shared validator shape */ }
-}
-```
-
-## Clean Architecture (CA)
-
-### File Placement
-
-| File | Purpose |
-|------|---------|
-| `Domain/Orders/Order.cs` | Entity (shared entity shape) |
-| `Application/Orders/CreateOrder/CreateOrderCommand.cs` | Command + response records |
-| `Application/Orders/CreateOrder/CreateOrderHandler.cs` | Mediator handler |
-| `Application/Orders/CreateOrder/CreateOrderValidator.cs` | Validator (shared shape) |
-| `Infrastructure/Persistence/Configurations/OrderConfiguration.cs` | EF configuration (shared shape) |
-| `Api/Endpoints/OrderEndpoints.cs` | Endpoint group (shared shape) |
-| `Tests/Application/Orders/CreateOrderTests.cs` | Integration tests (shared shape) |
-
-### Deltas
-
-- Commands implement `IRequest<Result<T>>` using **Mediator** (source-generated, MIT); handlers return `ValueTask`.
-- Handlers depend on the `IAppDbContext` abstraction, not the concrete DbContext.
-- Endpoints dispatch through `ISender` instead of injecting a handler directly.
-
-```csharp
-// Application/Orders/CreateOrder/CreateOrderCommand.cs
-public record CreateOrderCommand(string CustomerId, List<OrderItemDto> Items) : IRequest<Result<CreateOrderResponse>>;
-public record CreateOrderResponse(Guid Id, decimal Total, DateTimeOffset CreatedAt);
-
-// Application/Orders/CreateOrder/CreateOrderHandler.cs
-internal sealed class CreateOrderHandler(IAppDbContext db, TimeProvider clock)
-    : IRequestHandler<CreateOrderCommand, Result<CreateOrderResponse>>
-{
-    public async ValueTask<Result<CreateOrderResponse>> Handle(CreateOrderCommand request, CancellationToken ct)
-    {
-        var order = Order.Create(request.CustomerId, request.Items, clock.GetUtcNow());
-        db.Orders.Add(order);
-        await db.SaveChangesAsync(ct);
-        return new CreateOrderResponse(order.Id, order.Total, order.CreatedAt);
-    }
-}
-
-// Api/Endpoints/OrderEndpoints.cs — endpoint dispatches via ISender
-group.MapPost("/", async (CreateOrderCommand cmd, ISender sender, CancellationToken ct) =>
-{
-    var result = await sender.Send(cmd, ct);
-    return result.IsSuccess
-        ? TypedResults.Created($"/api/orders/{result.Value.Id}", result.Value)
-        : result.ToProblemDetails();
-})
-.WithName("CreateOrder").Produces<CreateOrderResponse>(201)
-.ProducesValidationProblem()
-.AddEndpointFilter<ValidationFilter<CreateOrderCommand>>();
-```
-
-## DDD + Clean Architecture
-
-Uses the CA file placement above, plus aggregates in `Domain/`.
-
-### Deltas
-
-- Domain logic lives in the aggregate root; the Application handler only
-  orchestrates persistence and stays thin.
-- Aggregates enforce invariants in factory methods and raise domain events.
-
-```csharp
-// Domain/Orders/Order.cs — aggregate root with invariant enforcement
-public sealed class Order : AggregateRoot
-{
-    private readonly List<OrderItem> _items = [];
-    public IReadOnlyList<OrderItem> Items => _items.AsReadOnly();
-    public decimal Total { get; private set; }
-    public OrderStatus Status { get; private set; }
-
-    public static Order Place(string customerId, List<(Guid ProductId, int Qty, decimal Price)> items, DateTimeOffset now)
-    {
-        if (items.Count == 0) throw new DomainException("Order must have at least one item.");
-        var order = new Order { Id = Guid.NewGuid(), Status = OrderStatus.Placed };
-        foreach (var (productId, qty, price) in items)
-            order._items.Add(OrderItem.Create(productId, qty, price));
-        order.Total = order._items.Sum(i => i.LineTotal);
-        order.AddDomainEvent(new OrderPlacedEvent(order.Id, customerId, order.Total, now));
-        return order;
-    }
-}
-```
-
-## Modular Monolith
-
-### File Placement
-
-| File | Purpose |
-|------|---------|
-| `Modules/{Name}/{Name}Module.cs` | DI registration class |
-| `Modules/{Name}/Features/{Operation}.cs` | Single-file feature (VSA shape, module DbContext) |
-| `Modules/{Name}/Endpoints/{Name}Endpoints.cs` | Endpoint group (shared shape) |
-| `Modules/{Name}/Persistence/{Name}DbContext.cs` | Module-scoped DbContext, isolated schema |
-| `Modules/{Name}/Persistence/Configurations/*.cs` | EF configurations (shared shape) |
-| `Tests/Modules/{Name}/*Tests.cs` | Integration tests (shared shape) |
-
-### Deltas
-
-- Each module owns its DbContext with an isolated schema; no cross-module
-  project references — cross-module communication via integration events.
-- Features follow the VSA single-file shape but inject the module DbContext
-  and publish integration events through `IEventBus`.
-
-```csharp
-// Modules/Inventory/InventoryModule.cs — DI only, no endpoint wiring
-public static class InventoryModule
-{
-    public static IServiceCollection AddInventoryModule(this IServiceCollection services, IConfiguration config)
-    {
-        services.AddDbContext<InventoryDbContext>(o => o.UseNpgsql(config.GetConnectionString("Inventory")));
-        return services;
-    }
-}
-
-// Modules/Inventory/Persistence/InventoryDbContext.cs — isolated schema
-internal sealed class InventoryDbContext(DbContextOptions<InventoryDbContext> options) : DbContext(options)
-{
-    public DbSet<StockItem> StockItems => Set<StockItem>();
-    protected override void OnModelCreating(ModelBuilder modelBuilder)
-    {
-        modelBuilder.HasDefaultSchema("inventory");
-        modelBuilder.ApplyConfigurationsFromAssembly(typeof(InventoryDbContext).Assembly);
-    }
-}
-
-// Modules/Orders/Features/PlaceOrder.cs — feature delta: module DbContext + IEventBus
-internal sealed class Handler(OrdersDbContext db, TimeProvider clock, IEventBus bus)
-{
-    public async Task<Response> HandleAsync(Command command, CancellationToken ct)
-    {
-        var order = Order.Place(command.CustomerId, command.Items, clock.GetUtcNow());
-        db.Orders.Add(order);
-        await db.SaveChangesAsync(ct);
-        await bus.PublishAsync(new OrderPlacedIntegrationEvent(order.Id, order.Total), ct);
-        return new Response(order.Id, order.Total);
-    }
 }
 ```
 
@@ -370,28 +387,39 @@ internal sealed class Handler(OrdersDbContext db, TimeProvider clock, IEventBus 
 ### Scaffolding Without Architecture
 
 ```csharp
-// BAD — generating code without knowing if project uses VSA, CA, or DDD
-public class CreateOrderHandler { /* random structure */ }
+// BAD — generating code without knowing the project's stack
+public class CreateProductHandler { /* random structure */ }
 
-// GOOD — detect first: "I see feature folders, so I'll scaffold using VSA patterns."
-public static class CreateOrder { /* VSA single-file feature */ }
+// GOOD — default to the reference stack for greenfield; detect existing shape otherwise
+public sealed class CreateProductCommandHandler(IProductRepository repo, IUnitOfWork uow)
+    : ICommandHandler<CreateProductCommand, Result<CreateProductResponse>> { }
+```
+
+### Reflection-Based Endpoint Discovery (breaks AOT)
+
+```csharp
+// BAD — IEndpointGroup auto-discovery scans the assembly; IL2026/IL3050 under AOT
+app.MapEndpoints();   // reference stack forbids this
+
+// GOOD — explicit IEndpointRegistrar registrations, looped in Program.cs
+builder.Services.AddSingleton<IEndpointRegistrar, ProductEndpoints>();
+```
+
+### EF Core / `db.Products` LINQ on the Reference Stack
+
+```csharp
+// BAD — EF Core AOT support is incomplete; Dapper maps by reflection
+var product = await db.Products.FirstOrDefaultAsync(p => p.Id == id, ct);
+
+// GOOD — ADO.NET calling a stored procedure, Rehydrate maps by column index
+await using var cmd = uow.CreateCommand("dbo.Product_GetById");
+cmd.CommandType = CommandType.StoredProcedure;
 ```
 
 ### Feature Without Tests
 
-Always scaffold feature + test as a single unit. `CreateOrder.cs` +
-`CreateOrderTests.cs` are never generated separately.
-
-### Entity Without EF Configuration
-
-```csharp
-// BAD — data annotations scattered in entity
-public class Product { [Key] public Guid Id { get; set; } [MaxLength(200)] public string Name { get; set; } = ""; }
-
-// GOOD — clean entity + separate IEntityTypeConfiguration<T>
-public sealed class Product { /* no attributes */ }
-internal sealed class ProductConfiguration : IEntityTypeConfiguration<Product> { /* all EF config */ }
-```
+Always scaffold feature + test as a single unit. `CreateProduct.cs` +
+`CreateProductTests.cs` are never generated separately.
 
 ### Anemic DTOs That Mirror Entities 1:1
 
@@ -407,10 +435,10 @@ public record ProductSummary(Guid Id, string Name, decimal Price);
 
 | Scenario | Architecture | Scaffold Pattern |
 |----------|-------------|-----------------|
-| New CRUD endpoint | VSA | Single-file feature (Command + Handler + Validator + Response) |
-| New business operation | CA | Command + Handler in Application/, Endpoint in Api/ |
-| Complex domain logic | DDD | Aggregate method + thin Application handler + domain event |
-| Feature in a module | Modular Monolith | Feature file in Modules/{Name}/Features/ with module DbContext |
-| New entity | Any | Entity class + `IEntityTypeConfiguration<T>` + migration |
-| New module | Modular Monolith | Module folder + DbContext + DI registration + integration events |
-| Architecture unknown | Any | **Ask first** — run architecture-advisor questionnaire |
+| New long-lived service / greenfield feature | CA + DDD (reference stack) | Aggregate + repository/stored-proc + source-gen Mediator handler + `IEndpointRegistrar` |
+| Complex domain logic | CA + DDD | Aggregate method + thin Application handler + domain event |
+| Feature in a module | Modular Monolith | Feature in `Modules/{Name}` using the reference stack + integration events |
+| New aggregate | Reference stack | Aggregate (`Create`/`Rehydrate`) + repository interface + stored procs |
+| New module | Modular Monolith | Module folder + repositories + DI registration + integration events |
+| Thin CRUD / short-lived MVP, no AOT need | VSA (fallback) | Single-file feature (Command + Handler + Validator + Response) + EF config |
+| Architecture unknown (existing codebase) | Any | **Ask first** — run architecture-advisor questionnaire |

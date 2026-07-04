@@ -196,7 +196,9 @@ await db.Orders.ToListAsync();
 await using var scope = serviceProvider.CreateAsyncScope();
 ```
 
-## EF Core: Tracking Queries for Read-Only Operations
+## EF Core: Tracking Queries for Read-Only Operations (Fallback Path Only)
+
+> **Applies to the EF Core fallback path only.** The reference stack uses ADO.NET + stored procedures and has no change tracker — see "Runtime-Built SQL Instead of Stored Procedures" below for the default-path guidance.
 
 **Problem:** Change tracking adds overhead for queries that only read data.
 
@@ -216,6 +218,24 @@ var orders = await db.Orders
 var orders = await db.Orders
     .Select(o => new OrderSummary(o.Id, o.Total, o.Status))
     .ToListAsync(ct);
+```
+
+## Runtime-Built SQL Instead of Stored Procedures (Reference Stack)
+
+**Problem:** On the AOT reference stack, data access goes through ADO.NET. Concatenating SQL text is an injection risk and scatters schema knowledge through C#. Every query/command must call a stored procedure named `{Entity}_{Verb}` with `CommandType.StoredProcedure`.
+
+```csharp
+// BAD — SQL text built at runtime; injection risk, no stored-proc contract
+await using var cmd = new SqlCommand(
+    $"SELECT * FROM Products WHERE Sku = '{sku}'", conn);
+
+// GOOD — parameterised stored procedure, column-index mapping in Rehydrate
+await using var cmd = new SqlCommand("dbo.Product_GetBySku", conn)
+{
+    CommandType = CommandType.StoredProcedure
+};
+cmd.Parameters.AddWithValue("@Sku", sku);
+await using var reader = await cmd.ExecuteReaderAsync(ct);
 ```
 
 ## Registering Scoped Services as Singletons
@@ -256,5 +276,66 @@ public async Task<List<Order>> GetOrdersAsync()
 public async Task<List<Order>> GetOrdersAsync(CancellationToken ct)
 {
     return await db.Orders.ToListAsync(ct);
+}
+```
+
+## MediatR (or Any Reflection-Based Mediator) Under AOT
+
+**Problem:** MediatR scans assemblies at runtime to build its handler registry. Under `PublishAot=true` this trips IL2026/IL3050 trim/AOT warnings and fails at runtime. The reference stack uses source-generated `Mediator` (martinothamar), whose dispatch table is built at compile time.
+
+```csharp
+// BAD — runtime assembly scanning; not AOT-safe, and MediatR is now commercially licensed
+builder.Services.AddMediatR(cfg => cfg.RegisterServicesFromAssembly(asm));
+
+// GOOD — source-generated dispatch table; analyzer lives in the API project ONLY
+builder.Services.AddMediator();
+```
+
+## Reflection-Based Endpoint / Type Scanning
+
+**Problem:** Auto-discovering endpoints (or DI registrations) via `Assembly.GetTypes()` + `Activator.CreateInstance` breaks trimming and Native AOT. There is no auto-discovery on the reference stack.
+
+```csharp
+// BAD — scans the assembly, instantiates by reflection; breaks AOT
+foreach (var type in asm.GetTypes().Where(t => typeof(IEndpointGroup).IsAssignableFrom(t)))
+    ((IEndpointGroup)Activator.CreateInstance(type)!).Map(app);
+
+// GOOD — explicit IEndpointRegistrar registrations, looped in Program.cs
+builder.Services.AddSingleton<IEndpointRegistrar, OrderEndpoints>();
+foreach (var registrar in app.Services.GetServices<IEndpointRegistrar>())
+    registrar.Register(app);
+```
+
+## Dual-Writing State and Integration Events
+
+**Problem:** Writing to the database and publishing to the broker in the same code path is not atomic — if the publish throws after the commit (or the commit fails after the publish), you get lost or phantom events. Use the transactional outbox instead.
+
+```csharp
+// BAD — DB write and broker send in the same path; one can fail after the other
+await repository.AddAsync(order, ct);
+await serviceBusSender.SendAsync(evt, ct);   // lost event if this throws after commit
+
+// GOOD — write the event to the outbox in the SAME transaction; publish asynchronously
+await outboxRepository.AddAsync(ToOutboxMessage(evt), ct);
+await unitOfWork.SaveChangesAsync(ct);        // aggregate + outbox row commit atomically
+```
+
+## A Singleton / BackgroundService Consuming a Scoped Service
+
+**Problem:** A `BackgroundService` is a singleton. Constructor-injecting a scoped service (a `ConnectionFactory`, `UnitOfWork`, or repository) makes the host throw at startup with `validateScopes: true` — or, worse, captures a scoped instance for the process lifetime. Inject `IServiceScopeFactory` and create a scope per unit of work.
+
+```csharp
+// BAD — BackgroundService (singleton) taking a scoped dependency; host throws at startup
+public sealed class OutboxProcessor(ConnectionFactory factory) : BackgroundService { }
+
+// GOOD — inject IServiceScopeFactory, scope per iteration
+public sealed class OutboxProcessor(IServiceScopeFactory scopes) : BackgroundService
+{
+    protected override async Task ExecuteAsync(CancellationToken ct)
+    {
+        await using var scope = scopes.CreateAsyncScope();
+        var factory = scope.ServiceProvider.GetRequiredService<ConnectionFactory>();
+        // ...poll, publish, checkpoint...
+    }
 }
 ```

@@ -14,106 +14,74 @@ description: >
 
 ## Core Principles
 
-1. **Minimal APIs are the default** — Use controllers only when migrating legacy code. Minimal APIs are lighter, faster, and compose well with any architecture style.
-2. **Group endpoints with `MapGroup`** — Never scatter individual `MapGet`/`MapPost` calls in `Program.cs`. Group related endpoints together.
+1. **Minimal APIs are the default** — Use controllers only when migrating legacy code. Minimal APIs are lighter, faster, AOT-compatible, and compose cleanly with the reference stack.
+2. **Group endpoints with `MapGroup`** — Never scatter individual `MapGet`/`MapPost` calls in `Program.cs`. Group related endpoints together in one file per resource.
 3. **Use `TypedResults` for OpenAPI** — `TypedResults.Ok(value)` gives you compile-time type safety AND correct OpenAPI documentation. `Results.Ok(value)` does not.
-4. **Metadata over comments** — Use `.WithName()`, `.WithTags()`, `.WithSummary()` to document endpoints. The metadata feeds into OpenAPI specs.
+4. **Wire endpoints explicitly, never by scanning** — `PublishAot=true` forbids reflection-based discovery. Register each group in DI and loop the registrations. Metadata (`.WithName()`, `.WithTags()`, `.WithSummary()`) feeds the OpenAPI spec.
 
 ## Patterns
 
-### Endpoint Group Auto-Discovery (Required Pattern)
+### Explicit Endpoint Registration (Required Pattern)
 
-Every endpoint group lives in its own file and implements `IEndpointGroup`. A single `app.MapEndpoints()` call in `Program.cs` discovers and registers all groups automatically. **Program.cs never changes when you add new endpoint groups.**
+Every endpoint group lives in its own file and implements `IEndpointRegistrar`. Groups are registered explicitly in DI and `Program.cs` loops the registrations in deterministic order. **No assembly scanning, no `Activator.CreateInstance`, no `app.MapEndpoints()`** — all break trimming/AOT.
 
 ```csharp
-// Extensions/IEndpointGroup.cs
-public interface IEndpointGroup
+// Extensions/IEndpointRegistrar.cs
+public interface IEndpointRegistrar
 {
-    void Map(IEndpointRouteBuilder app);
+    void Register(IEndpointRouteBuilder app);
 }
 ```
 
 ```csharp
-// Extensions/EndpointExtensions.cs
-public static class EndpointExtensions
-{
-    public static WebApplication MapEndpoints(this WebApplication app)
-    {
-        var groups = typeof(Program).Assembly
-            .GetTypes()
-            .Where(t => t.IsAssignableTo(typeof(IEndpointGroup)) && !t.IsInterface && !t.IsAbstract)
-            .Select(Activator.CreateInstance)
-            .Cast<IEndpointGroup>();
+// Program.cs — register each group explicitly, then loop
+builder.Services.AddSingleton<IEndpointRegistrar, OrderEndpoints>();
+builder.Services.AddSingleton<IEndpointRegistrar, ProductEndpoints>();
 
-        foreach (var group in groups)
-            group.Map(app);
-
-        return app;
-    }
-}
-```
-
-```csharp
-// Program.cs — this NEVER changes when adding endpoints
 var app = builder.Build();
-app.MapEndpoints();
+
+foreach (var registrar in app.Services.GetServices<IEndpointRegistrar>())
+    registrar.Register(app);
+
 app.Run();
 ```
 
+Why explicit over auto-discovery: the older `IEndpointGroup` + `typeof(Program).Assembly.GetTypes()` + `Activator.CreateInstance` pattern relies on runtime reflection, which the AOT trimmer removes — the app compiles but registers zero endpoints at runtime. Explicit registration is a few lines per feature and fully trim-safe.
+
 ```csharp
 // Features/Orders/OrderEndpoints.cs — one file per endpoint group
-public sealed class OrderEndpoints : IEndpointGroup
+public sealed class OrderEndpoints : IEndpointRegistrar
 {
-    public void Map(IEndpointRouteBuilder app)
+    public void Register(IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/orders").WithTags("Orders");
+        var group = app.MapGroup("/api/v1/orders").WithTags("Orders").RequireAuthorization();
 
         group.MapPost("/", CreateOrder)
             .WithName("CreateOrder")
             .WithSummary("Create a new order")
-            .Produces<OrderResponse>(StatusCodes.Status201Created)
-            .ProducesValidationProblem()
-            .RequireAuthorization();
+            .Produces<Guid>(StatusCodes.Status201Created)
+            .ProducesProblem(StatusCodes.Status400BadRequest);
 
         group.MapGet("/{id:guid}", GetOrder)
             .WithName("GetOrder")
             .Produces<OrderResponse>()
             .ProducesProblem(StatusCodes.Status404NotFound);
-
-        group.MapGet("/", ListOrders)
-            .WithName("ListOrders")
-            .Produces<PagedList<OrderResponse>>();
     }
 
-    private static async Task<Results<Created<OrderResponse>, ValidationProblem>> CreateOrder(
-        CreateOrderRequest request,
-        ISender sender,
-        CancellationToken ct)
+    private static async Task<Results<Created<Guid>, ProblemHttpResult>> CreateOrder(
+        CreateOrderCommand command, IMediator mediator, CancellationToken ct)
     {
-        var result = await sender.Send(new CreateOrder.Command(request.CustomerId, request.Items), ct);
+        var result = await mediator.Send(command, ct);
         return result.IsSuccess
-            ? TypedResults.Created($"/api/orders/{result.Value.Id}", result.Value)
-            : TypedResults.ValidationProblem(result.Errors);
+            ? TypedResults.Created($"/api/v1/orders/{result.Value}", result.Value)
+            : result.Error.ToProblem();   // Error.Code → HTTP status
     }
 
-    private static async Task<Results<Ok<OrderResponse>, NotFound>> GetOrder(
-        Guid id,
-        ISender sender,
-        CancellationToken ct)
+    private static async Task<Results<Ok<OrderResponse>, ProblemHttpResult>> GetOrder(
+        Guid id, IMediator mediator, CancellationToken ct)
     {
-        var result = await sender.Send(new GetOrder.Query(id), ct);
-        return result.IsSuccess
-            ? TypedResults.Ok(result.Value)
-            : TypedResults.NotFound();
-    }
-
-    private static async Task<Ok<PagedList<OrderResponse>>> ListOrders(
-        [AsParameters] ListOrdersQuery query,
-        ISender sender,
-        CancellationToken ct)
-    {
-        var result = await sender.Send(query, ct);
-        return TypedResults.Ok(result);
+        var result = await mediator.Send(new GetOrderQuery(id), ct);
+        return result.IsSuccess ? TypedResults.Ok(result.Value) : result.Error.ToProblem();
     }
 }
 ```
@@ -123,16 +91,12 @@ public sealed class OrderEndpoints : IEndpointGroup
 `TypedResults` provides compile-time guarantees and automatic OpenAPI schema generation.
 
 ```csharp
-// GOOD — TypedResults with union return type
-private static async Task<Results<Ok<Product>, NotFound, ValidationProblem>> GetProduct(
-    Guid id,
-    AppDbContext db,
-    CancellationToken ct)
+// GOOD — TypedResults with union return type; delegate to a query handler
+private static async Task<Results<Ok<ProductDto>, NotFound>> GetProduct(
+    Guid id, IMediator mediator, CancellationToken ct)
 {
-    var product = await db.Products.FindAsync([id], ct);
-    return product is not null
-        ? TypedResults.Ok(product)
-        : TypedResults.NotFound();
+    var result = await mediator.Send(new GetProductQuery(id), ct);
+    return result.IsSuccess ? TypedResults.Ok(result.Value) : TypedResults.NotFound();
 }
 ```
 
@@ -155,7 +119,7 @@ app.MapGet("/orders", ([AsParameters] ListOrdersQuery query) => ...);
 app.MapGet("/orders", ([FromHeader(Name = "X-Correlation-Id")] string? correlationId) => ...);
 
 // DI services are auto-resolved (no attribute needed)
-app.MapPost("/orders", (CreateOrderRequest request, ISender sender) => ...);
+app.MapPost("/orders", (CreateOrderCommand command, IMediator mediator) => ...);
 ```
 
 ### Endpoint Filters
@@ -202,7 +166,8 @@ if (app.Environment.IsDevelopment())
 {
     app.MapOpenApi();
 }
-app.MapEndpoints(); // auto-discovers all IEndpointGroup implementations
+foreach (var registrar in app.Services.GetServices<IEndpointRegistrar>())
+    registrar.Register(app);
 
 // Endpoint metadata enriches the OpenAPI spec
 group.MapPost("/", CreateOrder)
@@ -226,7 +191,7 @@ builder.Services.AddRateLimiter(options =>
     });
 });
 
-// Apply inside an IEndpointGroup.Map method
+// Apply inside an IEndpointRegistrar.Register method
 var group = app.MapGroup("/api/orders")
     .WithTags("Orders")
     .RequireRateLimiting("api");
@@ -249,66 +214,59 @@ group.MapGet("/{id:guid}", GetOrder)
 
 ## Anti-patterns
 
-### Don't Put Endpoints in Program.cs
+### Don't Scan Assemblies or Wire Endpoints in Program.cs
 
 ```csharp
-// BAD — endpoints scattered in Program.cs
-app.MapGet("/orders", async (AppDbContext db) => await db.Orders.ToListAsync());
-app.MapGet("/orders/{id}", async (Guid id, AppDbContext db) => await db.Orders.FindAsync(id));
-app.MapPost("/orders", async (Order order, AppDbContext db) => { /* ... */ });
-app.MapGet("/products", async (AppDbContext db) => await db.Products.ToListAsync());
+// BAD — reflection-based auto-discovery; the AOT trimmer strips the scan, zero endpoints register
+app.MapEndpoints();  // typeof(Program).Assembly.GetTypes() + Activator.CreateInstance under the hood
 
-// ALSO BAD — manual MapGroup calls in Program.cs (grows with every feature)
-app.MapGroup("/api/orders").WithTags("Orders").MapOrderEndpoints();
-app.MapGroup("/api/products").WithTags("Products").MapProductEndpoints();
-app.MapGroup("/api/customers").WithTags("Customers").MapCustomerEndpoints();
-// Program.cs grows every time you add a feature...
+// ALSO BAD — endpoints scattered / manually wired in Program.cs (grows with every feature)
+app.MapGet("/orders", GetOrders);
+app.MapGroup("/api/products").MapProductEndpoints();
 
-// GOOD — auto-discovered, Program.cs never changes
-app.MapEndpoints(); // discovers all IEndpointGroup implementations
+// GOOD — explicit IEndpointRegistrar registration + loop; trim-safe, deterministic
+builder.Services.AddSingleton<IEndpointRegistrar, OrderEndpoints>();
+foreach (var r in app.Services.GetServices<IEndpointRegistrar>()) r.Register(app);
 ```
 
 ### Don't Use Untyped Results
 
 ```csharp
 // BAD — Results.Ok doesn't contribute to OpenAPI schema
-private static async Task<IResult> GetOrder(Guid id, AppDbContext db)
+private static async Task<IResult> GetOrder(Guid id, IMediator mediator, CancellationToken ct)
 {
-    var order = await db.Orders.FindAsync(id);
-    return order is not null ? Results.Ok(order) : Results.NotFound();
+    var result = await mediator.Send(new GetOrderQuery(id), ct);
+    return result.IsSuccess ? Results.Ok(result.Value) : Results.NotFound();
 }
 
 // GOOD — TypedResults with explicit union type
-private static async Task<Results<Ok<Order>, NotFound>> GetOrder(Guid id, AppDbContext db)
+private static async Task<Results<Ok<OrderResponse>, NotFound>> GetOrder(Guid id, IMediator mediator, CancellationToken ct)
 {
-    var order = await db.Orders.FindAsync(id);
-    return order is not null ? TypedResults.Ok(order) : TypedResults.NotFound();
+    var result = await mediator.Send(new GetOrderQuery(id), ct);
+    return result.IsSuccess ? TypedResults.Ok(result.Value) : TypedResults.NotFound();
 }
 ```
 
 ### Don't Return Domain Entities Directly
 
 ```csharp
-// BAD — leaks internal structure, can't evolve independently
-app.MapGet("/orders/{id}", async (Guid id, AppDbContext db) =>
-    await db.Orders.Include(o => o.Items).FirstOrDefaultAsync(o => o.Id == id));
+// BAD — leaks internal aggregate structure, can't evolve independently, drags Domain types into JSON
+private static async Task<Ok<Order>> GetOrder(Guid id, IMediator mediator, CancellationToken ct) =>
+    TypedResults.Ok((await mediator.Send(new GetOrderQuery(id), ct)).Value);  // returns the aggregate
 
-// GOOD — map to a response DTO
-app.MapGet("/orders/{id}", async (Guid id, AppDbContext db) =>
+// GOOD — the query handler already projects to a DTO; the endpoint just returns it
+private static async Task<Results<Ok<OrderResponse>, NotFound>> GetOrder(Guid id, IMediator mediator, CancellationToken ct)
 {
-    var order = await db.Orders
-        .Where(o => o.Id == id)
-        .Select(o => new OrderResponse(o.Id, o.Total, o.CreatedAt))
-        .FirstOrDefaultAsync();
-    return order is not null ? TypedResults.Ok(order) : TypedResults.NotFound();
-});
+    var result = await mediator.Send(new GetOrderQuery(id), ct);
+    return result.IsSuccess ? TypedResults.Ok(result.Value) : TypedResults.NotFound();
+}
 ```
 
 ## Decision Guide
 
 | Scenario | Recommendation |
 |----------|---------------|
-| New HTTP API | `IEndpointGroup` per feature + `app.MapEndpoints()` auto-discovery |
+| New HTTP API | `IEndpointRegistrar` per feature + explicit DI registration + Program.cs loop |
 | Existing MVC project | Keep controllers, migrate incrementally |
 | OpenAPI documentation | Use `TypedResults` + `.WithName()` + `.WithSummary()` |
 | Request validation | Endpoint filter with FluentValidation |

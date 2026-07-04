@@ -1,84 +1,74 @@
 ---
 alwaysApply: true
 description: >
-  Enforces dependency direction, feature organization, and module boundary
-  rules for .NET solution architecture.
+  Enforces the AOT-first reference architecture: dependency direction, layer/feature
+  organization, data access, endpoint wiring, and module boundary rules.
 ---
 
 # Architecture Rules
 
-## Ask First, Recommend Second
+## Reference Stack First
 
-- **Never assume an architecture — use the architecture-advisor skill.** Every project has different constraints. Ask about team size, domain complexity, and deployment model before recommending Clean Architecture, VSA, DDD, or Modular Monolith.
+- **Default new services to the kit's reference architecture — use the architecture-advisor skill.** For a long-lived .NET 10 service the default is Native-AOT Clean Architecture (four layers) + tactical DDD + CQRS via source-generated Mediator + Result pattern + ADO.NET/stored procedures + transactional outbox. Simplify to Vertical Slice + EF Core only when AOT is not required and the domain is thin — and say why.
+
+## AOT Is the Constraint
+
+- **Assume `PublishAot=true` — no runtime reflection.** Every type in JSON serialization, DI, mediation, and routing is registered at compile time. This is why MediatR, EF Core, Dapper, Newtonsoft.Json, and reflection-based config are out.
+
+```csharp
+// DO — source-generated mediator (analyzer in the API project only)
+builder.Services.AddMediator();
+
+// DON'T — MediatR scans assemblies at runtime; IL2026/IL3050 under AOT
+builder.Services.AddMediatR(cfg => cfg.RegisterServicesFromAssembly(asm));
+```
 
 ## Data Access
 
-- **No repository pattern over EF Core.** `DbContext` is already a Unit of Work + Repository. Wrapping it adds indirection with no value and prevents access to EF Core features like change tracking, batching, and compiled queries.
+- **ADO.NET + stored procedures, not EF Core.** EF Core's AOT support is incomplete and Dapper maps by reflection. Use `Microsoft.Data.SqlClient` directly; every query/command calls a stored procedure named `{Entity}_{Verb}` — never build SQL text at runtime.
+- **Repository interfaces in Domain, implementations in Infrastructure.** A scoped `UnitOfWork` owns the `SqlConnection`/`SqlTransaction` so the aggregate write and the outbox row commit atomically.
 
 ```csharp
-// DO — inject DbContext directly
-public sealed class OrderService(AppDbContext db)
-{
-    public Task<Order?> GetAsync(Guid id, CancellationToken ct) =>
-        db.Orders.FindAsync([id], ct).AsTask();
-}
+// DO — stored procedure via ADO.NET, column-index mapping
+await using var cmd = new SqlCommand("dbo.Product_GetById", conn)
+    { CommandType = CommandType.StoredProcedure };
 
-// DON'T — generic repository wrapping EF
-public interface IRepository<T> { Task<T?> GetByIdAsync(Guid id); }
+// DON'T — EF Core / inline SQL text on the AOT path
+var order = await db.Orders.FirstOrDefaultAsync(o => o.Id == id, ct);
 ```
 
 ## Endpoint Organization
 
-- **Every endpoint group gets its own file implementing `IEndpointGroup`.** Never define endpoints inline in `Program.cs`. Each feature/resource gets a dedicated `*Endpoints.cs` file.
-- **Use `app.MapEndpoints()` for auto-discovery.** Program.cs calls `app.MapEndpoints()` once. This scans the assembly for all `IEndpointGroup` implementations and registers them. Program.cs never changes when adding new endpoints.
-- **Never add `MapGroup` or `Map*Endpoints()` calls to Program.cs.** Both inline endpoints and manual extension-method wiring in Program.cs are anti-patterns. The `IEndpointGroup` interface + auto-discovery is the only accepted pattern.
+- **Every endpoint group implements `IEndpointRegistrar` and is registered explicitly.** AOT forbids assembly scanning, so there is no auto-discovery. Register each group in DI and loop the registrations in `Program.cs`.
+- **Never define endpoints inline in `Program.cs`.** Each feature/resource gets a dedicated `*Endpoints.cs` file implementing `IEndpointRegistrar`.
 
 ```csharp
-// DO — auto-discovered endpoint group in its own file
-public sealed class OrderEndpoints : IEndpointGroup
-{
-    public void Map(IEndpointRouteBuilder app)
-    {
-        var group = app.MapGroup("/api/orders").WithTags("Orders");
-        group.MapGet("/", ListOrders);
-        group.MapPost("/", CreateOrder);
-    }
-}
+// DO — explicit registration, deterministic order, no reflection
+builder.Services.AddSingleton<IEndpointRegistrar, ProductEndpoints>();
+foreach (var r in app.Services.GetServices<IEndpointRegistrar>()) r.Register(app);
 
-// DON'T — manual wiring in Program.cs
-app.MapGroup("/api/orders").MapOrderEndpoints();
-app.MapGroup("/api/products").MapProductEndpoints();
+// DON'T — reflection-based auto-discovery breaks trimming/AOT
+app.MapEndpointsByScanningAssembly();
 ```
 
 ## Project Organization
 
-- **Feature folders over layer folders.** Vertical slices keep related code together, reducing the number of files you touch per feature.
+- **Layer projects, feature folders inside.** Split into `.Domain`, `.Application`, `.Infrastructure`, `.Api` projects; organize *within* Application by feature (`Products/Commands/`, `Products/Queries/`), not by technical type.
+- **Dependency direction is inward.** `Domain ← Application ← Infrastructure ← API`. Domain references no NuGet packages. Application references Domain only. The API is the only composition root. Never reverse these arrows.
+- **Module boundaries enforced through project references.** If two modules should not couple, they must not have a project reference. Communicate across boundaries via integration events or a shared contracts project.
 
-```
-# DO                          # DON'T
-Features/                     Controllers/
-  Orders/                       OrdersController.cs
-    CreateOrder.cs              ProductsController.cs
-    OrderEndpoints.cs           GetOrder.cs
-  Products/                   Services/
-    CreateProduct.cs            OrderService.cs
-    ProductEndpoints.cs         ProductService.cs
-```
+## Errors and Events
 
-- **Dependency direction is inward.** Domain depends on nothing. Application depends on Domain. Infrastructure depends on Application. Presentation depends on Application. Never reverse these arrows.
-- **Module boundaries enforced through project references.** If two modules should not couple, they must not have a project reference. Use integration events or a shared contracts project for cross-module communication.
+- **Expected failures return `Result<T>`, not exceptions.** Not-found, validation, and conflict are values mapped to HTTP status at the endpoint; exceptions are for the genuinely unexpected, caught once at the boundary.
+- **Never dual-write state and integration events.** Write the event to the outbox table in the same SQL transaction as the domain change; a background processor publishes to the broker afterwards.
 
 ## Shared Kernel
 
-- **Shared kernel contains only contracts, never business logic.** Shared projects hold interfaces, DTOs, and integration event definitions. Domain logic belongs in the owning module. Leaking logic into shared projects creates hidden coupling.
+- **Shared kernel contains only contracts, never business logic.** Interfaces, DTOs, and integration-event definitions only. Domain logic belongs in the owning module — leaking it into shared projects creates hidden coupling.
 
 ```csharp
 // DO — shared kernel has contracts
-public interface IOrderPlaced
-{
-    Guid OrderId { get; }
-    DateTimeOffset OccurredAt { get; }
-}
+public interface IOrderPlaced { Guid OrderId { get; } DateTimeOffset OccurredAt { get; } }
 
 // DON'T — shared kernel has domain logic
 public static class PricingCalculator { /* business rules */ }

@@ -74,7 +74,7 @@ Agents in `agents/` are specialist subagents.
 
 ### Rules
 
-Rules in `rules/dotnet/` are always-loaded conventions.
+Rules in `.claude/rules/` are always-loaded conventions.
 
 **Rule requirements:**
 - YAML frontmatter with `alwaysApply: true` and `description`

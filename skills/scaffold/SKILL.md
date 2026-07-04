@@ -1,12 +1,13 @@
 ---
 name: scaffold
 description: >
-  Architecture-aware feature scaffolding for .NET 10 projects. Detects the
-  project's architecture (VSA, Clean Architecture, DDD, Modular Monolith) and
-  generates complete feature slices with all required layers: endpoint,
-  handler, validator, DTOs, EF configuration, and integration tests — with
-  the completeness checklist and per-architecture code templates every
-  generated feature must satisfy.
+  Architecture-aware feature scaffolding for .NET 10 projects. Defaults to the
+  reference stack (Native-AOT Clean Architecture four layers + source-generated
+  Mediator + ADO.NET/stored procedures + IEndpointRegistrar) and generates
+  complete feature slices with all required parts: endpoint, command/query
+  handler, validator, DTOs, repository + stored-proc call, and integration
+  tests over in-memory fakes — with the completeness checklist and
+  per-architecture code templates every generated feature must satisfy.
   Use when: "scaffold", "create feature", "add feature", "new endpoint",
   "generate", "add entity", "scaffold a module", "add module", or when
   customizing generation templates or defining what a complete feature slice
@@ -19,17 +20,18 @@ description: >
 
 Generates a complete feature with all required files based on the project's
 architecture. Never generates half a feature — every scaffold includes the
-endpoint, handler, validation, DTOs, EF configuration, and at least one
-integration test as a single unit, written in modern C# 14 (primary
+endpoint, handler, validation, DTOs, repository + stored-proc call, and at
+least one integration test as a single unit, written in modern C# 14 (primary
 constructors, collection expressions, records, sealed handlers, TypedResults).
 
-Supported architectures (file placement maps and code shape templates live in
-`references/architecture-patterns.md`):
+The **reference-stack shape is the default**: Native-AOT Clean Architecture
+four layers, source-generated Mediator, ADO.NET/stored procedures, explicit
+`IEndpointRegistrar`. Supported architectures (file placement maps and code
+shape templates live in `references/architecture-patterns.md`):
 
-- **Vertical Slice Architecture (VSA)** — single-file features in `Features/`
-- **Clean Architecture (CA)** — files split across Domain, Application, Infrastructure, Api
-- **DDD + Clean Architecture** — aggregate roots, value objects, domain events, plus CA layers
-- **Modular Monolith** — self-contained modules with their own DbContext and integration events
+- **Clean Architecture + DDD (reference stack, DEFAULT)** — four layer projects (`.Domain ← .Application ← .Infrastructure ← .Api`), aggregates, value objects, domain events, ADO.NET repositories, source-gen Mediator
+- **Modular Monolith** — self-contained modules, each internally using the reference stack; cross-module comms via integration events
+- **Vertical Slice Architecture (VSA) — simpler fallback** — single-file features in `Features/` with EF Core `DbContext`-direct; only when the project explicitly took the fallback path
 
 ## When
 
@@ -45,8 +47,9 @@ Supported architectures (file placement maps and code shape templates live in
 
 Use the `architecture-advisor` skill to determine the project's architecture:
 - Examine folder structure, project references, and existing patterns
-- If architecture is ambiguous, ask the user rather than guessing
-- Load the matching architecture skill (vertical-slice, clean-architecture, ddd)
+- If this is a greenfield feature with no established shape, default to the reference stack (Clean Architecture + DDD, AOT)
+- If architecture is ambiguous in an existing codebase, ask the user rather than guessing
+- Load the matching architecture skill (clean-architecture, ddd; vertical-slice only if the project took the fallback path)
 
 ### Step 2: Clarify Scope
 
@@ -70,25 +73,24 @@ Match what exists. Do not impose new conventions on an established codebase.
 Generate every file the architecture requires, following the templates in
 `references/architecture-patterns.md`:
 
-- **VSA** — read the VSA section: single-file feature + endpoint group + EF config + tests
-- **Clean Architecture** — read the CA section: Mediator command/handler in Application, endpoint in Api
-- **DDD** — read the DDD section: aggregate with invariants and domain events, thin handler
-- **Modular Monolith** — read the Modular Monolith section: module DbContext, DI registration, integration events
+- **Clean Architecture + DDD (default)** — read the CA and DDD sections: aggregate with invariants and domain events in Domain, source-gen Mediator command/handler in Application, ADO.NET repository + stored-proc call in Infrastructure, `IEndpointRegistrar` in Api
+- **Modular Monolith** — read the Modular Monolith section: module registration, per-module repositories, integration events
+- **VSA (fallback only)** — read the VSA section: single-file feature + endpoint group + EF config + tests
 
 The reference also covers the shared shapes every architecture reuses
-(endpoint group, validator, entity + `IEntityTypeConfiguration<T>` pair,
-test fixture) and the anti-patterns to avoid.
+(endpoint registrar, validator, aggregate + repository/stored-proc pair,
+test fixture over in-memory fakes) and the anti-patterns to avoid.
 
 ### Step 5: Completeness Checklist (MANDATORY)
 
 Every scaffolded feature MUST include ALL nine items. Do not skip any:
 
-- [ ] **Endpoint** — `IEndpointGroup` file with a route group; never wired in Program.cs
-- [ ] **Handler** — `sealed`, primary constructor, one per operation
+- [ ] **Endpoint** — `IEndpointRegistrar` file with a route group, registered explicitly in DI (no assembly scanning, never wired inline in Program.cs)
+- [ ] **Handler** — `sealed`, primary constructor, one per operation (source-gen Mediator `ICommandHandler`/`IQueryHandler`, `ValueTask`)
 - [ ] **Validator** — FluentValidation rules with meaning (ranges, required, max lengths), wired via `.AddEndpointFilter<ValidationFilter<T>>()` on mutating endpoints
 - [ ] **DTOs** — records shaped for the consumer, never 1:1 entity mirrors
-- [ ] **EF configuration** — `IEntityTypeConfiguration<T>`; no data annotations on entities
-- [ ] **Integration tests** — `WebApplicationFactory` + Testcontainers, DI replacement via `services.RemoveAll<DbContextOptions<T>>()`
+- [ ] **Data access** — repository interface in Domain + ADO.NET/stored-proc implementation in Infrastructure; command repos share the scoped `UnitOfWork`. *(Fallback stack only: `IEntityTypeConfiguration<T>` with no data annotations on entities.)*
+- [ ] **Integration tests** — `WebApplicationFactory` over handwritten in-memory fakes, DI replacement via `services.RemoveAll<IProductRepository>()` / `RemoveAll<IUnitOfWork>()`
 - [ ] **OpenAPI metadata** — `.WithName()`, `.WithSummary()`, `.Produces<T>()`, `.ProducesValidationProblem()`, `.ProducesProblem(404)`
 - [ ] **CancellationToken** — on every async method and passed to every async call
 - [ ] **Result pattern** — handlers return `Result<T>`; endpoints map success → TypedResults, failure → `ToProblemDetails()`
@@ -113,30 +115,30 @@ If the build or tests fail, fix and re-run before presenting results.
 ```
 User: /scaffold a Product Catalog feature with CRUD operations
 
-Claude: Detected architecture: Vertical Slice Architecture
+Claude: Detected architecture: Clean Architecture + DDD (reference stack, AOT)
 
 Created files:
-  src/Features/Products/CreateProduct.cs     -- Command + handler + validator
-  src/Features/Products/GetProduct.cs        -- Query by ID + handler
-  src/Features/Products/ListProducts.cs      -- Paginated list + handler
-  src/Features/Products/UpdateProduct.cs     -- Command + handler + validator
-  src/Features/Products/DeleteProduct.cs     -- Command + handler
-  src/Features/Products/ProductEndpoints.cs  -- IEndpointGroup, OpenAPI metadata
-  src/Features/Products/ProductConfig.cs     -- EF Core configuration
-  tests/Features/Products/CreateProductTests.cs
-  tests/Features/Products/GetProductTests.cs
-  tests/Features/Products/ListProductsTests.cs
+  src/MyApp.Domain/Products/Product.cs                     -- Aggregate root + value objects + domain event
+  src/MyApp.Domain/Products/IProductRepository.cs          -- Repository interface (Domain)
+  src/MyApp.Application/Products/Commands/CreateProduct.cs  -- ICommand + handler + validator
+  src/MyApp.Application/Products/Queries/GetProduct.cs      -- IQuery + handler + DTO
+  src/MyApp.Application/Products/Queries/ListProducts.cs    -- Paginated query + handler
+  src/MyApp.Infrastructure/Products/ProductRepository.cs    -- ADO.NET + Product_* stored procs, shares UnitOfWork
+  src/MyApp.Api/Endpoints/ProductEndpoints.cs               -- IEndpointRegistrar, OpenAPI metadata
+  tests/MyApp.Tests/Products/CreateProductTests.cs          -- WebApplicationFactory over in-memory fakes
+  tests/MyApp.Tests/Products/GetProductTests.cs
 
-Checklist: 9/9 | Build: PASS | Tests: PASS
+Checklist: 9/9 | Build: PASS (AOT analyzers clean) | Tests: PASS
 
-All files follow your existing conventions (sealed handlers,
-primary constructors, TypedResults return types).
+All files follow the reference stack (source-gen Mediator, sealed handlers,
+primary constructors, TypedResults, Result pattern, zero runtime reflection).
 ```
 
 ## Related
 
 - `dotnet-init` — Initialize the project and CLAUDE.md before scaffolding features
-- `vertical-slice` — The VSA patterns the VSA scaffold follows
+- `architecture-advisor` — The reference stack the default scaffold shape follows
 - `clean-architecture` — Layering rules behind the CA scaffold
 - `ddd` — Aggregate and domain-event patterns behind the DDD scaffold
+- `vertical-slice` — The VSA patterns the fallback scaffold follows
 - `project-structure` — Where files belong in each architecture

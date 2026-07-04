@@ -8,8 +8,8 @@ This project uses [dotnet-claude-kit](https://github.com/codewithmukesh/dotnet-c
 |-------|------|-------------|
 | dotnet-architect | `agents/dotnet-architect.md` | Architecture decisions, project structure, module boundaries, feature scaffolding |
 | api-designer | `agents/api-designer.md` | Minimal API design, OpenAPI specs, versioning, rate limiting, CORS |
-| ef-core-specialist | `agents/ef-core-specialist.md` | Database design, EF Core queries, migrations, DbContext configuration |
-| test-engineer | `agents/test-engineer.md` | Test strategy, xUnit v3, WebApplicationFactory, Testcontainers |
+| ef-core-specialist | `agents/ef-core-specialist.md` | Data access — ADO.NET + stored procedures (reference stack); EF Core queries/migrations/DbContext for the simpler fallback path |
+| test-engineer | `agents/test-engineer.md` | Test strategy, xUnit v3, WebApplicationFactory over handwritten in-memory fakes (Testcontainers only as a fallback for real-DB coverage) |
 | security-auditor | `agents/security-auditor.md` | Auth systems, OWASP compliance, secrets management, vulnerability review |
 | performance-analyst | `agents/performance-analyst.md` | Profiling, benchmarks, caching strategy, async pattern optimization |
 | devops-engineer | `agents/devops-engineer.md` | Docker, CI/CD pipelines, .NET Aspire orchestration, deployment |
@@ -23,6 +23,8 @@ Skills live in `skills/<skill-name>/SKILL.md` and follow the Agent Skills open s
 
 ### .NET Domain Skills
 api-versioning, architecture-advisor, aspire, authentication, caching, ci-cd, clean-architecture, configuration, ddd, dependency-injection, docker, ef-core, error-handling, httpclient-factory, logging, messaging, minimal-api, modern-csharp, openapi, opentelemetry, project-setup, project-structure, resilience, scalar, serilog, testing, vertical-slice, container-publish
+
+> **Reference stack first.** `architecture-advisor`, `clean-architecture`, and `ddd` describe the kit's primary Native-AOT Clean + DDD + CQRS + ADO.NET/stored-procedures stack. `vertical-slice` and `ef-core` are the **simpler fallback** path (short-lived / thin-domain / non-AOT apps) — not co-equal defaults.
 
 ### Workflow Skills (each registers a slash command and carries its methodology inline)
 build-fix, checkpoint, code-review, de-sloppify, dotnet-init, health-check, migrate, plan, scaffold, security-scan, spec, tdd, verify, wrap-up
@@ -56,12 +58,12 @@ Always prefer MCP tools over reading full source files to conserve context windo
 
 ## Rules
 
-Always-applied coding conventions live in `rules/dotnet/`:
+Always-applied coding conventions live in `.claude/rules/`:
 
 - `coding-style.md` -- C# 14 style, naming, file organization
-- `architecture.md` -- Dependency direction, feature folders, data access
+- `architecture.md` -- AOT-first Clean layers, dependency direction, ADO.NET/stored procedures, repository interfaces in Domain, explicit `IEndpointRegistrar` wiring
 - `security.md` -- Secrets, input validation, auth, transport security
-- `testing.md` -- Integration-first, xUnit v3, Testcontainers, AAA
+- `testing.md` -- Integration-first over handwritten in-memory fakes, `WebApplicationFactory`, AAA
 - `performance.md` -- CancellationToken, TimeProvider, caching, async
 - `error-handling.md` -- Result pattern, ProblemDetails, exception boundaries
 - `git-workflow.md` -- Conventional commits, atomic commits, branch safety
